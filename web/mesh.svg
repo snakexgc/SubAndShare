@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 460 280" fill="none">
+<defs>
+<linearGradient id="plate" x2=".8" y2="1"><stop stop-color="#afabff"/><stop offset="1" stop-color="#645be7"/></linearGradient>
+<linearGradient id="base" x2=".7" y2="1"><stop stop-color="#7870ed"/><stop offset="1" stop-color="#3c32b8"/></linearGradient>
+<g id="box" stroke="#b7baff" stroke-width="1.5" stroke-linejoin="round">
+<path d="M-51 0 0-26 51 0v25L0 51l-51-26z" fill="url(#base)"/>
+<path d="m-51 0 51 26L51 0 0-26z" fill="url(#plate)"/>
+<path d="M0 26v25m-39-34 22 11" stroke-linecap="round"/>
+<path d="M18 30l7-4m8-4 7-4" stroke="#84ffdf" stroke-width="4" stroke-linecap="round"/>
+</g>
+<g id="node"><use href="#box" y="32"/><use href="#box"/><use href="#box" y="-32"/></g>
+</defs>
+<g stroke="#777cda" stroke-width="1"><path d="m-80 111 400 200m-230-320 400 200M12 204 420 0m-303 291 389-194M-50 179 290 9m-90 286 315-158M50 40l389 194M-35 56l400 200" opacity=".38"/></g>
+<path d="m89 169 136-70 138 69-138 68zM225 236V99" stroke="#acaeff" stroke-width="2" stroke-dasharray="5 5"/>
+<g fill="#91f4cb"><circle cx="154" cy="201" r="4"/><circle cx="225" cy="193" r="4"/><circle cx="298" cy="200" r="4"/></g>
+<use href="#node" transform="translate(225 74) scale(1.05)"/>
+<use href="#node" transform="translate(85 141) scale(.77)"/>
+<use href="#node" transform="translate(364 141) scale(.77)"/>
+<g transform="translate(225 235)"><path d="m-36 0 36-18 36 18-36 18z" stroke="#acaeff" fill="#463db1"/><path d="m-20 0 20-10 20 10L0 10z" fill="#83f5d7"/></g></svg>

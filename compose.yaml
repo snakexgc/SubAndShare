@@ -1,0 +1,11 @@
+services:
+  subandshare:
+    image: ${SAS_IMAGE:-subandshare:local}
+    restart: unless-stopped
+    stop_grace_period: 150s
+    ports:
+      - "${SAS_BIND:-127.0.0.1}:${SAS_PORT:-8650}:8650"
+    environment:
+      TZ: ${TZ:-UTC}
+    volumes:
+      - ./data:/data

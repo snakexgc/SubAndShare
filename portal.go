@@ -1,0 +1,357 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/url"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"subandshare/internal/inbound"
+	"subandshare/internal/subscription"
+)
+
+func (s *server) portalRoutes(mux *http.ServeMux) {
+	for route, file := range map[string]string{
+		"{$}": "portal/index.html", "portal.js": "portal/portal.js", "portal.css": "portal/portal.css",
+		"logo.svg": "logo.svg", "mesh.svg": "mesh.svg",
+	} {
+		mux.HandleFunc("GET /portal/"+route, func(w http.ResponseWriter, r *http.Request) {
+			http.ServeFileFS(w, r, assets, "web/"+file)
+		})
+	}
+}
+
+type portalNode struct {
+	MachineName string `json:"machineName"`
+	Relay       bool   `json:"relay,omitempty"`
+	Name        string `json:"name"`
+	Protocol    string `json:"protocol"`
+	Network     string `json:"network"`
+	Security    string `json:"security"`
+	Port        int    `json:"port"`
+	Enable      bool   `json:"enable"`
+	Link        string `json:"link,omitempty"`
+}
+
+// Expose only the subscriber's own client URIs, never server keys or panel records.
+type portalData struct {
+	Role       string       `json:"role"`
+	Username   string       `json:"username"`
+	Name       string       `json:"name"`
+	Status     string       `json:"status"`
+	Monthly    bool         `json:"monthly"`
+	Up         int64        `json:"up"`
+	Down       int64        `json:"down"`
+	Total      int64        `json:"total"`
+	Remaining  int64        `json:"remaining"`
+	ExpiryTime int64        `json:"expiryTime"`
+	Link       string       `json:"link"`
+	Nodes      []portalNode `json:"nodes"`
+}
+
+// An administrator has no implicit grant. Only an explicitly associated
+// subscription is visible here, even if other users have matching names.
+func (c config) personalSubscription(sess loginSession) *subscriber {
+	for i := range c.Users {
+		u := &c.Users[i]
+		if !u.Account.Active {
+			continue
+		}
+		switch sess.role {
+		case roleAdmin:
+			if u.Account.Admin && u.Account.Username == c.AdminUsername {
+				return u
+			}
+		case roleUser:
+			if !u.Account.Admin && u.ID == sess.userID && u.Desired.Enable && u.Pending != "删除" && string(u.Account.Salt) == sess.salt {
+				return u
+			}
+		}
+	}
+	return nil
+}
+
+func (s *server) personalAction(w http.ResponseWriter, r *http.Request, action string, change passwordChange) {
+	denied := func() { fail(w, 401, "请重新登录") }
+	if _, ok := s.auth.session(r); !ok {
+		denied()
+		return
+	}
+	s.write.Lock()
+	defer s.write.Unlock()
+	if r.Context().Err() != nil {
+		return
+	}
+	sess, ok := s.auth.session(r)
+	if !ok {
+		denied()
+		return
+	}
+	c, err := s.load()
+	if err != nil {
+		fail(w, 500, "无法读取配置")
+		return
+	}
+	u := c.personalSubscription(sess)
+	if sess.role != roleAdmin && u == nil {
+		denied()
+		return
+	}
+	switch action {
+	case "member/password":
+		if err := s.changePassword(&c, sess, change); err != nil {
+			fail(w, 400, err.Error())
+			return
+		}
+		s.auth.logout(w, r)
+	case "member/rotate":
+		if u == nil || u.Pending != "" || !u.Desired.Enable {
+			fail(w, 400, "暂无可更换链接的个人订阅")
+			return
+		}
+		i := slices.IndexFunc(c.Users, func(x subscriber) bool { return x.ID == u.ID })
+		if err := s.rotateUser(r.Context(), &c, i, true); err != nil {
+			fail(w, 400, err.Error())
+			return
+		}
+		respond(w, 200, true)
+	}
+}
+
+func (s *server) portalMe(w http.ResponseWriter, r *http.Request) {
+	denied := func() { fail(w, 401, "请重新登录") }
+	sess, ok := s.auth.session(r)
+	if !ok {
+		denied()
+		return
+	}
+	epoch := s.keyEpoch.Load()
+	c, err := s.load()
+	if err != nil {
+		fail(w, 503, "无法读取配置")
+		return
+	}
+	// Keep the console available to administrators during panel outages.
+	adminView := func(status string) {
+		respond(w, 200, portalData{Role: roleAdmin, Username: c.AdminUsername, Status: status, Nodes: []portalNode{}})
+	}
+	unavailable := func() {
+		if sess.role == roleAdmin {
+			adminView("unavailable")
+			return
+		}
+		fail(w, 503, "暂时无法核对订阅信息，请稍后刷新")
+	}
+	u := c.personalSubscription(sess)
+	if u == nil {
+		if sess.role == roleAdmin {
+			adminView("unassigned")
+		} else {
+			denied()
+		}
+		return
+	}
+	if sess.role == roleAdmin && !u.Desired.Enable {
+		adminView("disabled")
+		return
+	}
+	if c.LinksPending || u.Pending != "" || epoch%2 != 0 {
+		unavailable()
+		return
+	}
+	select {
+	case s.shareSlots <- struct{}{}:
+		defer func() { <-s.shareSlots }()
+	default:
+		unavailable()
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	data, err := s.portalSnapshot(ctx, c, *u)
+	if err != nil {
+		unavailable()
+		return
+	}
+	// Recheck the session, assignment, URL and grant after remote calls.
+	fresh, err := s.load()
+	if err != nil || fresh.PublicURL != c.PublicURL || !samePanels(c, fresh, *u) || epoch != s.keyEpoch.Load() {
+		unavailable()
+		return
+	}
+	now, ok := s.auth.session(r)
+	if !ok || sess != now {
+		denied()
+		return
+	}
+	current := fresh.personalSubscription(sess)
+	if current == nil || !sameGrant(*u, *current) || u.Name != current.Name {
+		unavailable()
+		return
+	}
+	if current.Desired.ExpiryTime > 0 && current.Desired.ExpiryTime <= time.Now().UnixMilli() {
+		data.Status, data.Link = "expired", ""
+		for i := range data.Nodes {
+			data.Nodes[i].Link = ""
+		}
+	}
+	data.Role = sess.role
+	respond(w, 200, data)
+}
+
+func (s *server) portalSnapshot(ctx context.Context, c config, u subscriber) (portalData, error) {
+	data, _, err := s.aggregate(ctx, c, u)
+	return data, err
+}
+
+type panelShare struct {
+	usage    counter
+	nodes    []portalNode
+	links    []string
+	disabled bool
+	err      error
+}
+
+func sameIDs(a, b []int) bool {
+	a, b = slices.Clone(a), slices.Clone(b)
+	slices.Sort(a)
+	slices.Sort(b)
+	return slices.Equal(a, b)
+}
+
+func (s *server) panelShare(ctx context.Context, c config, u subscriber, e linkEdge) (out panelShare) {
+	b, ok := u.Panels[e.ID]
+	if !ok || b.Closing != nil || b.Creating || b.NextRecord != nil || !sameIDs(b.IDs, []int{e.InboundID}) {
+		out.err = subscription.ErrDenied
+		return
+	}
+	m, _ := c.machine(e.MachineID)
+	exit, _ := c.machine(e.ExitID)
+	p, err := s.verifiedPanel(ctx, c, b.MachineID)
+	if err != nil {
+		out.err = err
+		return
+	}
+	var v subscription.View
+	var links []string
+	if u.Capped {
+		v, err = subscription.Get(ctx, p, b.Record)
+	} else {
+		v, links, err = subscription.PortalLinks(ctx, p, b.Record, u.Desired.native(b.IDs, false))
+	}
+	if err != nil || !sameIDs(v.InboundIDs, b.IDs) || v.UUID != b.UUID || v.Flow != "xtls-rprx-vision" {
+		out.err = subscription.ErrDenied
+		if err != nil {
+			out.err = err
+		}
+		return
+	}
+	out.usage = counter{v.Up, v.Down}
+	out.disabled = !v.Enable && !v.Expired() && !v.Exhausted()
+	if e.cross() {
+		h, ok := u.Panels[e.hop()]
+		if !ok || h.Creating || h.NextRecord != nil {
+			out.err = subscription.ErrDenied
+			return
+		}
+		hp, err := s.verifiedPanel(ctx, c, h.MachineID)
+		if err != nil {
+			out.err = err
+			return
+		}
+		hv, err := subscription.Get(ctx, hp, h.Record)
+		if err != nil || hv.UUID != h.UUID || hv.Flow != "xtls-rprx-vision" || !sameIDs(hv.InboundIDs, h.IDs) {
+			out.err = subscription.ErrDenied
+			return
+		}
+		out.disabled = out.disabled || (!hv.Enable && !hv.Expired() && !hv.Exhausted())
+		if !hv.CanShare() {
+			links = nil
+		}
+	}
+	rows, err := inbound.List(ctx, p)
+	if err != nil {
+		out.err = err
+		return
+	}
+	i := slices.IndexFunc(rows, func(r inbound.Summary) bool { return r.ID == e.InboundID && r.NodeID == 0 })
+	if i < 0 {
+		out.err = subscription.ErrDenied
+		return
+	}
+	row := rows[i]
+	name := strings.TrimSpace(row.Remark)
+	if name == "" {
+		name = fmt.Sprintf("入站 #%d", row.ID)
+	}
+	name = m.Name + " · " + name + " → " + exit.Name + " · " + e.OutboundTag
+	node := portalNode{MachineName: m.Name, Relay: e.cross(), Name: name, Protocol: row.Protocol, Network: row.Network, Security: row.Security, Port: row.Port, Enable: eligible(row)}
+	if node.Enable {
+		for _, link := range links {
+			parsed, err := url.Parse(link)
+			target, ok := parseTarget(link)
+			if err != nil || parsed.User == nil || parsed.User.Username() != b.UUID || parsed.Query().Get("flow") != "xtls-rprx-vision" || !ok || !target.matches(row) {
+				continue
+			}
+			parsed.Fragment = name
+			parsed.RawFragment = ""
+			node.Link = parsed.String()
+			out.links = []string{node.Link}
+			break
+		}
+	}
+	out.nodes = []portalNode{node}
+	return
+}
+
+func (s *server) aggregate(ctx context.Context, c config, u subscriber) (portalData, []string, error) {
+	if c.LinksPending || u.Pending != "" {
+		return portalData{}, nil, subscription.ErrDenied
+	}
+	parts := make([]panelShare, len(c.Links))
+	var wg sync.WaitGroup
+	for i, e := range c.Links {
+		wg.Go(func() { parts[i] = s.panelShare(ctx, c, u, e) })
+	}
+	wg.Wait()
+	out := portalData{Username: u.Account.Username, Name: u.Name, Nodes: []portalNode{}, Monthly: u.Desired.Monthly, Total: u.Desired.Total, ExpiryTime: u.Desired.ExpiryTime}
+	used := u.Carried
+	var links []string
+	disabled := !u.Desired.Enable
+	for i, part := range parts {
+		if part.err != nil {
+			return portalData{}, nil, part.err
+		}
+		if !u.addUsage(&used, c.Links[i].ID, part.usage) {
+			return portalData{}, nil, subscription.ErrDenied
+		}
+		disabled = disabled || part.disabled
+		links = append(links, part.links...)
+		out.Nodes = append(out.Nodes, part.nodes...)
+	}
+	out.Up, out.Down = used.Up, used.Down
+	out.Remaining = max(0, out.Total-used.Up-used.Down)
+	switch {
+	case out.ExpiryTime > 0 && out.ExpiryTime <= time.Now().UnixMilli():
+		out.Status = "expired"
+	case u.Capped || used.spent(out.Total):
+		out.Status = "exhausted"
+		out.Remaining = 0
+	case disabled:
+		out.Status = "disabled"
+	case len(links) == 0:
+		out.Status = "empty"
+	default:
+		out.Status = "active"
+		out.Link = c.subscriptionURL(u.Key)
+		return out, links, nil
+	}
+	for i := range out.Nodes {
+		out.Nodes[i].Link = ""
+	}
+	return out, nil, nil
+}

@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="referrer" content="no-referrer">
+  <title>节点管理 · SubAndShare</title>
+  <link rel="icon" type="image/svg+xml" href="./logo.svg">
+  <link rel="stylesheet" href="./portal.css">
+  <script type="module" src="./portal.js"></script>
+</head>
+<body>
+  <svg class="symbols" aria-hidden="true" width="0" height="0">
+    <symbol id="eye" viewBox="0 0 24 24"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></symbol>
+    <symbol id="eye-off" viewBox="0 0 24 24"><path d="m3 3 18 18M9.8 5.2A10 10 0 0 1 12 5c6.5 0 10 7 10 7a19 19 0 0 1-3 4M6 6.7C3.4 8.7 2 12 2 12s3.5 7 10 7c1.8 0 3.5-.5 4.8-1.2M10 10a3 3 0 0 0 4 4"/></symbol>
+    <symbol id="copy-icon" viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></symbol>
+  </svg>
+
+  <p id="loading" role="status">正在读取订阅信息…</p>
+  <noscript>请启用 JavaScript 后访问用户中心。</noscript>
+
+  <div id="account" hidden>
+    <header>
+      <div class="wrap topbar">
+        <div class="brand"><img width="32" height="32" src="./logo.svg" alt=""><span>SubAndShare</span></div>
+        <span id="who"></span>
+        <a id="admin" href="/#servers" hidden>
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/></svg>
+          管理后台
+        </a>
+        <button id="password" aria-haspopup="dialog">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M7 10V7a5 5 0 0 1 10 0v3m-5 5v2"/></svg>
+          修改密码
+        </button>
+        <button id="logout" aria-label="退出登录" title="退出登录">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M10 4H4v16h6M10 12h11l-4-4m4 4-4 4"/></svg>
+          <span>退出登录</span>
+        </button>
+      </div>
+    </header>
+    <main class="wrap">
+      <div class="heading">
+        <h1 tabindex="-1">节点管理</h1>
+        <span id="status" class="badge" hidden></span>
+        <span class="muted" id="updated" role="status"></span>
+        <button id="refresh" title="刷新数据" aria-label="刷新数据">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M20 5v6h-6m6 0a8 8 0 1 0-1 5"/></svg>
+          <span>刷新</span>
+        </button>
+      </div>
+      <p role="alert" id="service-error" class="error" hidden></p>
+      <section class="card placeholder" id="placeholder" role="status" hidden>
+        <img src="./mesh.svg" alt="" width="176" height="107">
+        <h2 id="placeholder-title"></h2>
+        <p id="hint" class="muted"></p>
+      </section>
+      <div id="dashboard" hidden>
+        <div class="overview">
+          <section class="balance card">
+            <h2 id="balance-title">剩余流量</h2>
+            <div class="amount"><strong id="balance"></strong><span id="unit"></span></div>
+            <div class="usage"><span id="used"></span><span id="total"></span></div>
+            <progress aria-label="已用流量占比"></progress>
+            <div class="breakdown">
+              <span><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 21V4m-7 7 7-7 7 7"/></svg>上传 <strong id="up"></strong></span>
+              <span><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3v17m-7-7 7 7 7-7"/></svg>下载 <strong id="down"></strong></span>
+            </div>
+          </section>
+          <section class="subscription card">
+            <div class="subscription-head">
+              <h2>我的订阅</h2>
+              <button id="rotate" aria-haspopup="dialog">
+                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-2 2M14 11a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l2-2"/></svg>
+                更换链接
+              </button>
+            </div>
+            <dl>
+              <div><dt>到期时间</dt><dd id="expires"></dd></div>
+              <div><dt>流量重置</dt><dd id="cycle"></dd></div>
+            </dl>
+            <div id="link-block">
+              <label for="link">订阅链接</label>
+              <div class="actions">
+                <div class="field">
+                  <input id="link" type="text" readonly autocomplete="off" spellcheck="false">
+                  <button class="icon" id="reveal" aria-label="显示订阅链接" aria-controls="link">
+                    <svg aria-hidden="true"><use href="#eye"/></svg>
+                  </button>
+                </div>
+                <button class="primary" id="copy">
+                  <svg aria-hidden="true"><use href="#copy-icon"/></svg>
+                  <span>复制链接</span>
+                </button>
+              </div>
+              <p role="status" class="muted" id="copy-result"></p>
+            </div>
+            <p id="unavailable" hidden></p>
+          </section>
+        </div>
+        <section class="nodes card">
+          <div class="heading">
+            <h2>授权节点</h2>
+            <span class="muted" id="node-count"></span>
+          </div>
+          <table aria-label="授权节点">
+            <thead><tr><th>节点名称 / 服务器</th><th>协议</th><th>传输与安全</th><th>端口</th><th>状态</th><th>节点分享</th></tr></thead>
+            <tbody></tbody>
+          </table>
+          <p class="muted" id="empty" hidden>暂无授权节点</p>
+        </section>
+      </div>
+    </main>
+  </div>
+  <dialog id="password-dialog" aria-labelledby="password-title">
+    <form method="post">
+      <h2 id="password-title">修改密码</h2>
+      <p class="muted">保存后需要在所有设备上重新登录。订阅链接保持不变。</p>
+      <label>原密码<input name="old" type="password" autocomplete="current-password" required autofocus></label>
+      <label>新密码<input name="password" type="password" autocomplete="new-password" placeholder="10 至 256 字节" required></label>
+      <label>确认新密码<input name="repeat" type="password" autocomplete="new-password" required></label>
+      <p class="error" role="alert" hidden></p>
+      <footer>
+        <button type="button">取消</button>
+        <button class="primary" type="submit">保存并重新登录</button>
+      </footer>
+    </form>
+  </dialog>
+  <dialog id="rotate-dialog" aria-labelledby="rotate-title">
+    <form method="post">
+      <h2 id="rotate-title">更换订阅链接</h2>
+      <p>旧链接将立即失效。更换后，请复制新链接并在客户端更新订阅。</p>
+      <p class="muted">本人所有入口和中转节点的旧 UUID 将失效。已用流量和有效期保持原值。</p>
+      <p class="error" role="alert" hidden></p>
+      <footer>
+        <button type="button" autofocus>取消</button>
+        <button class="primary" type="submit">确认更换</button>
+      </footer>
+    </form>
+  </dialog>
+  <dialog id="share-dialog" aria-labelledby="share-title">
+    <div class="heading">
+      <h2 id="share-title"></h2>
+      <button class="icon" id="share-close" aria-label="关闭" autofocus>
+        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 6l12 12M6 18 18 6"/></svg>
+      </button>
+    </div>
+    <p class="muted">请手动复制下方已选中的链接。</p>
+    <textarea id="share-value" aria-label="手动复制链接" rows="4" spellcheck="false" autocomplete="off" readonly></textarea>
+  </dialog>
+  <template id="node">
+    <tr>
+      <td><div class="node-name">
+        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 3h18v7H3zM3 14h18v7H3zM6.5 6.5h1m-1 11h1"/></svg>
+        <div><strong></strong><span class="muted"></span></div>
+      </div></td>
+      <td class="protocol"></td>
+      <td class="transport"></td>
+      <td class="port"></td>
+      <td class="node-status"><span class="badge"></span></td>
+      <td>
+        <button class="node-copy">
+          <svg aria-hidden="true"><use href="#copy-icon"/></svg>
+          <span role="status">复制链接</span>
+        </button>
+        <small class="no-link" hidden>暂无分享链接</small>
+      </td>
+    </tr>
+  </template>
+</body>
+</html>

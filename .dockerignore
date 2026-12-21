@@ -1,0 +1,12 @@
+**
+!go.mod
+!go.sum
+!*.go
+!internal/
+!internal/**
+!web/
+!web/**
+**/*_test.go
+**/*.db
+**/*.key
+**/.env*

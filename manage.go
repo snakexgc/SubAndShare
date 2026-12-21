@@ -1,0 +1,348 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"subandshare/internal/inbound"
+	"subandshare/internal/panel"
+)
+
+type status struct {
+	GUID    string `json:"panelGuid"`
+	Version string `json:"panelVersion"`
+	Xray    struct {
+		State   string
+		Version string
+	}
+}
+
+func check(ctx context.Context, p *panel.Client, m machine) (status, error) {
+	var st status
+	err := p.Do(ctx, "GET", "/server/status", nil, &st)
+	if err != nil {
+		return st, err
+	}
+	if st.GUID == "" {
+		return st, errors.New("面板未返回 panelGuid，请检查 3x-ui 版本和权限")
+	}
+	if m.GUID != "" && st.GUID != m.GUID {
+		return st, errors.New("面板 GUID 已改变，已阻止操作")
+	}
+	return st, nil
+}
+
+type formMachine struct {
+	ID, Name, URL, Username, Password, Token, Pin, Mode string
+}
+
+func (s *server) saveMachine(ctx context.Context, c *config, f formMachine, test bool) (any, error) {
+	u, err := panel.NormalizeURL(f.URL)
+	if err != nil {
+		return nil, err
+	}
+	pin, err := panel.NormalizePin(f.Pin)
+	if err != nil {
+		return nil, err
+	}
+	old, found := c.machine(f.ID)
+	if f.ID != "" && !found {
+		return nil, errors.New("找不到服务器")
+	}
+	name := strings.TrimSpace(f.Name)
+	if name == "" || len([]rune(name)) > 64 {
+		return nil, errors.New("请填写 1 至 64 个字符的服务器名称")
+	}
+	m := machine{ID: f.ID, GUID: old.GUID, Name: name, Config: panel.Config{URL: u, Pin: pin}}
+	same := found && old.Config.URL == u && old.Config.Pin == pin
+	if f.Mode == "token" {
+		m.Config.Token = strings.TrimSpace(f.Token)
+		if same && m.Config.Token == "" {
+			m.Config.Token = old.Config.Token
+		}
+	} else {
+		m.Config.Username = strings.TrimSpace(f.Username)
+		m.Config.Password = f.Password
+		if same && f.Password == "" && old.Config.Username == m.Config.Username {
+			m.Config.Password = old.Config.Password
+		}
+	}
+	if found && !same && (m.Config.Password == "" && m.Config.Token == "") {
+		return nil, errors.New("地址或证书变化后需重新输入凭据")
+	}
+	p, err := s.client(m)
+	if err != nil {
+		return nil, err
+	}
+	st, err := check(ctx, p, m)
+	if err != nil {
+		return nil, err
+	}
+
+	m.GUID = st.GUID
+	result := jsonObj{"version": st.Version, "guid": st.GUID}
+	readInbounds(ctx, p, result)
+	if test {
+		return result, nil
+	}
+	for _, v := range c.Machines {
+		if v.ID != m.ID && (v.GUID == m.GUID || v.Config.URL == u || strings.EqualFold(name, v.Name)) {
+			return nil, errors.New("服务器名称、地址或 GUID 已存在")
+		}
+	}
+	if found {
+		for i := range c.Machines {
+			if c.Machines[i].ID == m.ID {
+				c.Machines[i] = m
+			}
+		}
+		s.pool.Lock()
+		if old.Config != m.Config {
+			delete(s.clients, old.Config)
+		}
+		s.pool.Unlock()
+	} else {
+		m.ID = random(8)
+		c.Machines = append(c.Machines, m)
+	}
+	result["id"] = m.ID
+	return result, s.save(*c)
+}
+
+type clientRow struct {
+	Email, SubID string
+	Traffic      *counter
+}
+
+func clientRows(ctx context.Context, p *panel.Client) (map[string]clientRow, error) {
+	var rows []clientRow
+	if err := p.Do(ctx, "GET", "/clients/list", nil, &rows); err != nil {
+		return nil, err
+	}
+	out := map[string]clientRow{}
+	for _, v := range rows {
+		out[v.Email] = v
+	}
+	return out, nil
+}
+
+type jsonObj = map[string]any
+
+func readInbounds(ctx context.Context, p *panel.Client, info jsonObj) []inbound.Summary {
+	sub, cancel := context.WithTimeout(ctx, 9*time.Second)
+	defer cancel()
+	rows, err := inbound.List(sub, p)
+	if err != nil {
+		info["inboundError"] = err.Error()
+		return nil
+	}
+	count := 0
+	for _, r := range rows {
+		if r.NodeID == 0 {
+			count++
+		}
+	}
+	info["localCount"] = count
+	return rows
+}
+
+type localInbound struct {
+	MachineID string `json:"machineId"`
+	inbound.Summary
+}
+
+func (s *server) verifiedPanel(ctx context.Context, c config, id string) (*panel.Client, error) {
+	m, ok := c.machine(id)
+	if id == "" || !ok {
+		return nil, errors.New("服务器不存在，请刷新")
+	}
+	p, err := s.client(m)
+	if err != nil {
+		return nil, err
+	}
+	if _, err = check(ctx, p, m); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+func (s *server) removeMachine(c *config, id string) error {
+	m, ok := c.machine(id)
+	if !ok {
+		return errors.New("服务器不存在")
+	}
+	for _, e := range c.Links {
+		if e.MachineID == id || e.ExitID == id {
+			return errors.New("请先删除使用此服务器的链路")
+		}
+	}
+	if c.LinksPending {
+		return errors.New("请先完成链路同步")
+	}
+	for _, u := range c.Users {
+		for _, b := range u.Panels {
+			if b.MachineID == id {
+				return fmt.Errorf("用户「%s」的账号尚未清理", u.Name)
+			}
+		}
+	}
+	c.Machines = slices.DeleteFunc(c.Machines, func(m machine) bool { return m.ID == id })
+	s.pool.Lock()
+	delete(s.clients, m.Config)
+	s.pool.Unlock()
+	return s.save(*c)
+}
+
+// Query panels independently. Never import a remote mirror from /inbounds/list.
+func (s *server) state(ctx context.Context, c config) jsonObj {
+	machines := make([]jsonObj, len(c.Machines))
+	catalogs := make([][]inbound.Summary, len(c.Machines))
+	stats := make([]map[string]clientRow, len(c.Machines))
+	var wg sync.WaitGroup
+	for i, m := range c.Machines {
+		wg.Go(func() {
+			mode := "password"
+			if m.Config.Token != "" {
+				mode = "token"
+			}
+			row := jsonObj{"id": m.ID, "name": m.Name, "guid": m.GUID, "url": m.Config.URL, "username": m.Config.Username, "pin": m.Config.Pin, "mode": mode, "online": false}
+			machines[i] = row
+			sub, cancel := context.WithTimeout(ctx, 18*time.Second)
+			defer cancel()
+			start := time.Now()
+			p, err := s.client(m)
+			if err != nil {
+				row["error"] = err.Error()
+				return
+			}
+			st, err := check(sub, p, m)
+			if err != nil {
+				row["error"] = err.Error()
+				return
+			}
+			row["latency"] = time.Since(start).Milliseconds()
+			row["version"], row["xray"], row["online"] = st.Version, st.Xray.State, true
+			catalogs[i] = readInbounds(sub, p, row)
+			if slices.ContainsFunc(c.Users, func(u subscriber) bool {
+				for _, b := range u.Panels {
+					if b.MachineID == m.ID {
+						return true
+					}
+				}
+				return false
+			}) {
+				stats[i], err = clientRows(sub, p)
+				if err != nil {
+					row["clientError"] = err.Error()
+				}
+			}
+		})
+	}
+	wg.Wait()
+	rows := []localInbound{}
+	for i, list := range catalogs {
+		for _, r := range list {
+			if r.NodeID == 0 {
+				rows = append(rows, localInbound{c.Machines[i].ID, r})
+			}
+		}
+	}
+	users := []jsonObj{}
+	for _, u := range c.Users {
+		usage := u.Carried
+		grants := []inboundRef{}
+		for _, e := range c.Links {
+			r := inboundRef{e.MachineID, e.InboundID}
+			if !slices.Contains(grants, r) {
+				grants = append(grants, r)
+			}
+		}
+		var unavailable []string
+		for i, m := range c.Machines {
+			for key, b := range u.Panels {
+				if b.MachineID != m.ID {
+					continue
+				}
+				r, ok := stats[i][b.Record.Email]
+				if !ok || r.SubID != b.Record.SubID || r.Traffic == nil || !u.addUsage(&usage, key, *r.Traffic) {
+					unavailable = append(unavailable, m.Name)
+				}
+			}
+		}
+		issue := u.LastError
+		if len(unavailable) > 0 && issue == "" {
+			issue = "无法核对用量 · " + strings.Join(unavailable, "、")
+		}
+		x := u.Desired
+		users = append(users, jsonObj{"id": u.ID, "name": u.Name, "enable": x.Enable, "monthly": x.Monthly,
+			"total": x.Total, "expiryTime": x.ExpiryTime, "grants": grants, "nodeCount": len(c.Links), "up": usage.Up, "down": usage.Down,
+			"link": c.subscriptionURL(u.Key), "pending": u.Pending, "error": issue, "capped": u.Capped, "account": u.Account.summary()})
+	}
+	return jsonObj{"machines": machines, "inbounds": rows, "users": users, "publicURL": c.PublicURL, "portalURL": c.PublicURL + "/", "adminUsername": c.AdminUsername, "linksPending": c.LinksPending}
+}
+
+func (s *server) manage(ctx context.Context, c *config, action string, b []byte) (any, error) {
+	if action == "state" {
+		return s.state(ctx, *c), nil
+	}
+	switch action {
+	case "accountSet", "accountRevoke", "accountPassword":
+		return s.manageAccount(c, action, b)
+	case "machineTest", "machineSave":
+		var f formMachine
+		if err := json.Unmarshal(b, &f); err != nil {
+			return nil, err
+		}
+		return s.saveMachine(ctx, c, f, action == "machineTest")
+	case "publicURL":
+		var f struct{ URL string }
+		if err := json.Unmarshal(b, &f); err != nil {
+			return nil, err
+		}
+		if f.URL != "" {
+			u, err := panel.NormalizeURL(f.URL)
+			if err != nil {
+				return nil, err
+			}
+			f.URL = u
+		}
+		c.PublicURL = f.URL
+		return true, s.save(*c)
+	case "password":
+		var f passwordChange
+		if err := json.Unmarshal(b, &f); err != nil {
+			return nil, err
+		}
+		return true, s.changePassword(c, loginSession{role: roleAdmin}, f)
+	}
+
+	if strings.HasPrefix(action, "inbound") {
+		return s.manageInbound(ctx, *c, action, b)
+	}
+	if strings.HasPrefix(action, "links") {
+		return s.manageLinks(ctx, c, action, b)
+	}
+	if strings.HasPrefix(action, "outboundSource") {
+		return s.manageOutboundSources(ctx, *c, action, b)
+	}
+	if strings.HasPrefix(action, "outbound") {
+		return s.manageOutbound(ctx, *c, action, b)
+	}
+	if strings.HasPrefix(action, "user") {
+		return s.user(ctx, c, action, b)
+	}
+	if action == "machineDelete" {
+		var req struct{ ID string }
+		if json.Unmarshal(b, &req) != nil {
+			return nil, errors.New("无效参数")
+		}
+		return true, s.removeMachine(c, req.ID)
+	}
+	return nil, errors.New("未知操作")
+}

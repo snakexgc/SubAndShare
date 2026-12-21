@@ -1,0 +1,64 @@
+/* Per-server outbound order is also the Xray template order. */
+.ob-tools,.ob-more:not([hidden]),.ob-tag,.ob-order{display:flex;align-items:center}
+.ob-tools,.ob-more,.ob-tag{gap:8px}
+.ob-tools,.ob-more{justify-content:flex-end;flex-wrap:wrap}
+.ob-more{padding-block:5px;border-top:1px solid var(--border)}
+.ob-more .link{gap:4px}
+.ob-more .glyph{width:16px;height:16px}
+.ob-tools [aria-expanded=true]{background:#e3e5fa}
+.ob-tools [aria-expanded=true] .glyph{transform:rotate(90deg)}
+.ob-tip{padding:0 5px 10px}
+.ob-note{margin:14px 3px 0}
+.ob-raw{display:block;width:100%;background:#fafbff;color:var(--ink);border:1px solid #d6dbe6;resize:vertical;min-height:240px;border-radius:9px;padding:14px;font:13px/1.6 Consolas,monospace;direction:ltr}
+#ob-browser td{overflow-wrap:anywhere;white-space:normal;min-width:92px}
+#ob-browser td:first-child{min-width:184px;max-width:310px}
+#ob-browser .ob-tag{flex-wrap:wrap;gap:6px}
+.ob-order{margin:3px 0 -4px -4px;gap:4px}
+.ob-order .icon{width:27px;min-height:27px}
+.ob-order .icon:disabled{opacity:.28}
+.ob-order .glyph{width:15px;height:15px}
+.ob-order .icon:not(:disabled):hover{color:var(--accent)}
+.ob-destination{font:12.5px/1.6 Consolas,monospace;white-space:normal;max-width:360px}
+#ob-browser .ob-usage span{display:block;white-space:nowrap;font-size:12.5px;line-height:1.85}
+#ob-browser .ob-usage span+span{color:var(--muted)}
+.ob-delay .link{margin-left:-4px}
+.ob-delay .link.ob-ok{color:var(--green)}
+.ob-delay .link.ob-fail{color:var(--danger)}
+#ob-browser td.ob-delay{max-width:220px}
+@media(min-width:701px) and (max-width:1150px){
+ #ob-browser td:first-child{min-width:166px}
+ #ob-browser .table-wrap td .actions{display:grid;grid-template-columns:repeat(3,auto)}
+ #ob-browser .table-wrap .actions .icon{width:30px;min-height:34px}
+}
+@media(min-width:701px) and (max-width:960px){
+ aside nav a{padding-inline:7px}
+ aside nav .glyph{display:none}
+}
+@media(max-width:700px){
+ aside nav{gap:0}
+ aside nav a{font-size:clamp(12px,3.35vw,14px);padding-inline:3px}
+ #ob-browser .toolbar{gap:6px 10px;padding:12px 14px}
+ #ob-browser .ib-header{display:block}
+ .ob-tools,.ob-more{gap:2px;padding:0;border-top:1px solid #dfe2f5}
+ :is(.ob-tools,.ob-more) .link{flex:1 1 auto;padding-inline:2px}
+ #ob-browser .table-wrap td{padding:0;max-width:none;min-width:0}
+ #ob-browser .table-wrap td:first-child{grid-column:1/5}
+ #ob-browser .table-wrap td:nth-child(2){grid-column:5/-1;text-align:right}
+ #ob-browser .table-wrap td:nth-child(3){grid-column:1/-1}
+ #ob-browser .table-wrap td:nth-child(3)::before{content:"目标地址"}
+ #ob-browser .table-wrap td:nth-child(4){grid-column:span 3}
+ #ob-browser .table-wrap td:nth-child(4)::before{content:"上传 / 下载"}
+ #ob-browser .table-wrap td:nth-child(5){grid-column:span 3}
+ #ob-browser .table-wrap td:nth-child(5)::before{content:"延迟 / 出口"}
+ #ob-browser .ob-order{gap:2px;margin-bottom:-9px}
+ #ob-browser .ob-order .icon{width:38px;min-height:38px}
+ #ob-browser .ob-order .icon::after{display:none}
+ #ob-browser .actions [data-ob=view]::after{content:"查看"}
+ #ob-browser .actions [data-ob=copy]::after{content:"复制"}
+ #ob-browser .actions [data-ob=reset]::after{content:"清零"}
+ #ob-browser .ob-destination{max-width:none}
+}
+@media(max-width:420px){
+ #ob-browser select[name=server]{flex-basis:100%}
+ :is(.ob-tools,.ob-more) .glyph{display:none}
+}

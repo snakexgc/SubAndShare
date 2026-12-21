@@ -1,0 +1,26 @@
+#json-code{
+  position:relative;counter-reset:json-line;box-sizing:border-box;min-width:0;max-width:100%;
+  margin:12px 0 0;padding:12px;max-height:min(48dvh,560px);overflow:auto;overscroll-behavior:contain;
+  color-scheme:dark;background:#1e1e1e;color:#e2e2e2;border:1px solid #434a5a;border-radius:8px;
+  font:13px/1.65 "Cascadia Mono",Consolas,monospace;tab-size:2;white-space:pre-wrap;
+  overflow-wrap:anywhere;user-select:text;direction:ltr;
+}
+#json-code:has(> .json-line){
+  --gutter:6ch;padding-left:calc(var(--gutter) + 12px);
+  background:linear-gradient(to right,#232323 var(--gutter),#414141 var(--gutter),
+    #414141 calc(var(--gutter) + 1px),#1e1e1e calc(var(--gutter) + 1px));
+}
+#json-code .json-line{counter-increment:json-line}
+#json-code .json-line::before{
+  content:counter(json-line);content:counter(json-line) / "";
+  position:absolute;left:0;width:calc(var(--gutter) - 1ch);text-align:right;
+  color:#9a9a9a;user-select:none;pointer-events:none;
+}
+#json-code .json-key{color:#ff8080}
+#json-code .json-string{color:#a6d781}
+#json-code .json-number{color:#ffc579}
+#json-code .json-literal{color:#83bdff}
+@media (max-width:700px){
+  #json-code{font-size:12px;padding:10px 8px}
+  #json-code:has(> .json-line){padding-left:calc(var(--gutter) + 8px)}
+}

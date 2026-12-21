@@ -1,0 +1,108 @@
+name: Release binaries
+
+on:
+  push:
+    tags:
+      - '**'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: ${{ !github.event.deleted }}
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout tagged commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.25.x'
+          check-latest: true
+
+      - name: Test
+        run: go test ./...
+
+      - name: Build release archives
+        shell: bash
+        run: |
+          export LC_ALL=C
+          if [[ ! "$GITHUB_REF_NAME" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+            echo '::error::Git tag must also be a valid Docker tag.'
+            exit 1
+          fi
+          RELEASE_DIR="$RUNNER_TEMP/subandshare-release"
+          mkdir -p "$RELEASE_DIR"
+          timestamp=$(git show -s --format=%ct HEAD)
+
+          for arch in amd64 arm64; do
+            stage=$(mktemp -d)
+            cp README.md "$stage/README.md"
+
+            CGO_ENABLED=0 GOOS=windows GOARCH="$arch" go build -trimpath -ldflags='-s -w' -o "$stage/SubAndShare.exe" .
+            touch -d "@$timestamp" "$stage/SubAndShare.exe" "$stage/README.md"
+            (cd "$stage" && zip -X -q "$RELEASE_DIR/SubAndShare-windows-$arch.zip" SubAndShare.exe README.md)
+
+            binary="subandshare-linux-$arch"
+            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -ldflags='-s -w' -o "$stage/$binary" .
+            chmod 755 "$stage/$binary"
+            tar --owner=0 --group=0 --numeric-owner --mtime="@$timestamp" -czf "$RELEASE_DIR/SubAndShare-linux-$arch.tar.gz" -C "$stage" "$binary" README.md
+          done
+
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:$GITHUB_REF_NAME"
+          sed "s|subandshare:local|$image|" compose.yaml > "$RELEASE_DIR/compose.yaml"
+          (cd "$RELEASE_DIR" && sha256sum *.zip *.tar.gz compose.yaml > SHA256SUMS)
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          RELEASE_DIR="$RUNNER_TEMP/subandshare-release"
+          encoded_tag=$(jq -rn --arg tag "$RELEASE_TAG" '$tag | @uri')
+          release_info="$RUNNER_TEMP/subandshare-release.json"
+          status=$(curl --silent --show-error \
+            --header "Authorization: Bearer $GH_TOKEN" \
+            --header 'Accept: application/vnd.github+json' \
+            --output "$release_info" --write-out '%{http_code}' \
+            "$GITHUB_API_URL/repos/$GH_REPO/releases/tags/$encoded_tag")
+
+          case "$status" in
+            200)
+              for file in "$RELEASE_DIR"/*.zip "$RELEASE_DIR"/*.tar.gz "$RELEASE_DIR/compose.yaml" "$RELEASE_DIR/SHA256SUMS"; do
+                name=$(basename "$file")
+                digest="sha256:$(sha256sum "$file" | cut -d ' ' -f1)"
+                existing=$(jq -r --arg name "$name" '.assets[] | select(.name == $name and .state == "uploaded") | .digest // ""' "$release_info")
+                if [[ "$existing" != "$digest" ]]; then
+                  if jq -e '.immutable' "$release_info" > /dev/null; then
+                    echo "Cannot change $name on immutable release $RELEASE_TAG" >&2
+                    exit 1
+                  fi
+                  gh release upload --clobber -- "$RELEASE_TAG" "$file"
+                fi
+              done
+              if jq -e '.draft' "$release_info" > /dev/null; then
+                gh release edit --verify-tag --draft=false -- "$RELEASE_TAG"
+              fi
+              ;;
+            404)
+              gh release create --verify-tag --generate-notes --title "$RELEASE_TAG" -- "$RELEASE_TAG" "$RELEASE_DIR"/*
+              ;;
+            *)
+              echo "Failed to query the release (HTTP $status)" >&2
+              cat "$release_info" >&2
+              exit 1
+              ;;
+          esac
