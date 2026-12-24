@@ -32,15 +32,13 @@ func newMembers(t *testing.T) portalFixture {
 	checkAPI(t, h, admin, "publicURL", jsonObj{"url": "https://sub.example.com"}, 200)
 	for i, username := range []string{"lin", "指定用户"} {
 		input := userInput{userPolicy: userPolicy{Enable: true, Monthly: i == 0, Total: 1 << 30}}
-		body := jsonObj{"username": username, "password": testMemberPassword, "input": input}
+		body := jsonObj{"profileId": defaultProfile, "input": input}
 		if i == 0 {
 			body["name"] = "小林"
 		}
-		rec := checkAPI(t, h, admin, "userSave", body, 200)
-		var data struct{ ID string }
-		if json.Unmarshal(rec.Body.Bytes(), &data) != nil || data.ID == "" {
-			t.Fatal("no id on creation")
-		}
+		inv := issueTestInvite(t, h, admin, body)
+		rec := checkAPI(t, h, nil, "register", inv.signup(username), 200)
+		requireSessionCookie(t, rec, roleUser)
 	}
 	stored, err := s.load()
 	if err != nil || len(stored.Users) != 2 {
@@ -117,13 +115,14 @@ func TestPortalAccountLifecycle(t *testing.T) {
 	checkAPI(t, h, f.manager, "accountRevoke", jsonObj{"id": f.first.ID}, 200)
 	checkAPI(t, h, cookie, "member/me", jsonObj{}, 401)
 	checkAPI(t, h, nil, "login", login, 400)
+	checkAPI(t, h, f.manager, "accountSet", arg, 400)
+	inv := issueTestInvite(t, h, f.manager, jsonObj{"userId": f.first.ID})
 	for _, name := range []string{testAdminUsername, strings.ToLower(testAdminUsername), f.second.Account.Username, " trailing "} {
-		arg["username"] = name
-		checkAPI(t, h, f.manager, "accountSet", arg, 400)
+		checkAPI(t, h, nil, "register", inv.signup(name), 400)
 	}
-	arg["username"] = "replacement"
-	checkAPI(t, h, f.manager, "accountSet", arg, 200)
-	login["username"] = arg["username"]
+	login["username"] = "replacement"
+	checkAPI(t, h, nil, "register", jsonObj{"username": login["username"], "password": login["password"], "token": inv.token}, 200)
+	checkAPI(t, h, nil, "register", inv.signup("second-account"), 400)
 	cookie = requireSessionCookie(t, checkAPI(t, h, nil, "login", login, 200), "user")
 	if me := memberView(t, h, cookie); me.Username != "replacement" || me.Link != "https://sub.example.com/login?"+f.first.Key {
 		t.Fatal("new credentials did not bind to the existing subscription")
@@ -145,7 +144,7 @@ func TestPortalIsolationAndQuota(t *testing.T) {
 		"userSave", "userDelete", "machineSave", "accountInvite", "accountSet", "accountPassword", "accountRevoke", "password", "inboundAdvanced",
 		"outboundList", "outboundGet", "outboundExport", "outboundSave", "outboundMove", "outboundDelete", "outboundImport", "outboundTest", "outboundReset",
 		"outboundSourceList", "outboundSourceSave", "outboundSourcePreview", "outboundSourceRefresh", "outboundSourceToggle", "outboundSourceMove", "outboundSourceDelete",
-		"linksGet", "linksSave", "linksSync",
+		"linksGet", "linksSave", "linksSync", "linksCreate", "linksRename", "linksDelete", "inviteCreate", "inviteRevoke",
 	} {
 		checkAPI(t, h, cookie, action, jsonObj{"id": f.second.ID}, 401)
 	}
@@ -157,7 +156,7 @@ func TestPortalIsolationAndQuota(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	first, second := f.first.Panels[c.Links[0].ID].Record, f.second.Panels[c.Links[0].ID].Record
+	first, second := f.first.Panels[c.Profiles[0].Edges[0].ID].Record, f.second.Panels[c.Profiles[0].Edges[0].ID].Record
 	traffic := func(up, down int64) {
 		t.Helper()
 		if err := p.Do(t.Context(), "POST", "/clients/updateTraffic/"+first.Email, jsonObj{"upload": up, "download": down}, nil); err != nil {
@@ -167,7 +166,7 @@ func TestPortalIsolationAndQuota(t *testing.T) {
 	me := func() portalData {
 		t.Helper()
 		res := checkAPI(t, h, cookie, "member/me", jsonObj{}, 200).Body
-		for _, secret := range []string{f.second.Key, f.second.Name, f.second.Panels[c.Links[0].ID].UUID, second.Email, second.SubID, first.SubID, first.Email, "JP · Tokyo", "SG · Marina", "test-admin", "server2.example.com", "server3.example.com", "privateKey", "target", "testseed", "nodeId", "inboundIds"} {
+		for _, secret := range []string{f.second.Key, f.second.Name, f.second.Panels[c.Profiles[0].Edges[0].ID].UUID, second.Email, second.SubID, first.SubID, first.Email, "JP · Tokyo", "SG · Marina", "test-admin", "server2.example.com", "server3.example.com", "privateKey", "target", "testseed", "nodeId", "inboundIds"} {
 			if strings.Contains(res.String(), secret) {
 				t.Fatal("foreign user data or panel metadata disclosed")
 			}
@@ -246,7 +245,7 @@ func TestPortalAuthorizedNodeLinks(t *testing.T) {
 	sessions := []*http.Cookie{memberLogin(t, h, nil, f.first), memberLogin(t, h, nil, f.second)}
 	checkAPI(t, h, f.manager, "inboundToggle", jsonObj{"machineId": f.hosts[0], "id": 1, "enable": false}, 400)
 	// Both accounts receive the same ordered graph, with different native clients.
-	hk := c.Links[0]
+	hk := c.Profiles[0].Edges[0]
 	jp := linkEdge{MachineID: f.hosts[1], InboundID: 2, ExitID: f.hosts[1], OutboundTag: "direct"}
 	applyGraph(t, f.server, &c, []linkEdge{jp, hk})
 	seen := map[string]bool{}
@@ -262,7 +261,7 @@ func TestPortalAuthorizedNodeLinks(t *testing.T) {
 				t.Fatal("incorrect ordered link")
 			}
 			id := u.User.Username()
-			if id == "" || seen[id] || id != c.Users[i].Panels[c.Links[j].ID].UUID {
+			if id == "" || seen[id] || id != c.Users[i].Panels[c.Profiles[0].Edges[j].ID].UUID {
 				t.Fatal("exposed a duplicate or foreign credential")
 			}
 			seen[id] = true

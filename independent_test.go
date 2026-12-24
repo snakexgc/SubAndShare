@@ -17,7 +17,7 @@ import (
 func applyGraph(t *testing.T, s *server, c *config, edges []linkEdge) {
 	t.Helper()
 	v := s.linkInventory(t.Context(), *c)
-	raw, _ := json.Marshal(jsonObj{"version": v.Version, "edges": edges})
+	raw, _ := json.Marshal(jsonObj{"version": v.Version, "profileId": defaultProfile, "edges": append([]linkEdge{}, edges...)})
 	if _, err := s.manage(t.Context(), c, "linksSave", raw); err != nil {
 		t.Fatal(err)
 	}
@@ -38,7 +38,11 @@ func userAction(t *testing.T, s *server, c *config, action string, args jsonObj,
 
 func addMember(t *testing.T, s *server, c *config, name string, want bool) {
 	t.Helper()
-	userAction(t, s, c, "userSave", jsonObj{"username": name, "password": testMemberPassword, "input": userInput{userPolicy{Enable: true, Total: 1000, Monthly: true}}}, want)
+	status := http.StatusOK
+	if !want {
+		status = http.StatusAccepted
+	}
+	registerTestMember(t, s, c, name, userPolicy{Total: 1000, Monthly: true}, status)
 }
 
 func setCounter(t *testing.T, s *server, c config, b panelBinding, up, down int64) {
@@ -63,7 +67,7 @@ func TestLinksSeparateNodesAndPrivateTransit(t *testing.T) {
 	applyGraph(t, s, c, edges)
 	addMember(t, s, c, "one", true)
 	addMember(t, s, c, "two", true)
-	e := c.Links[2]
+	e := c.Profiles[0].Edges[2]
 	u, v := c.Users[0], c.Users[1]
 	if len(u.Panels) != 5 || len(v.Panels) != 5 || u.Panels[e.hop()].Record == v.Panels[e.hop()].Record {
 		t.Fatal("incorrect private transit bindings")
@@ -90,14 +94,14 @@ func TestLinksSeparateNodesAndPrivateTransit(t *testing.T) {
 		}
 		for i, node := range me.Nodes {
 			link, err := url.Parse(node.Link)
-			if err != nil || link.User == nil || link.User.Username() != member.Panels[c.Links[i].ID].UUID || link.Query().Get("flow") != "xtls-rprx-vision" || node.Relay != (i == 2) {
+			if err != nil || link.User == nil || link.User.Username() != member.Panels[c.Profiles[0].Edges[i].ID].UUID || link.Query().Get("flow") != "xtls-rprx-vision" || node.Relay != (i == 2) {
 				t.Fatal("wrong native credential or flow")
 			}
 		}
 	}
 	setCounter(t, s, *c, u.Panels[e.ID], 20, 30)
 	setCounter(t, s, *c, u.Panels[e.hop()], 19, 29)
-	setCounter(t, s, *c, u.Panels[c.Links[0].ID], 5, 10)
+	setCounter(t, s, *c, u.Panels[c.Profiles[0].Edges[0].ID], 5, 10)
 	me, err := s.portalSnapshot(t.Context(), *c, u)
 	if err != nil || me.Up != 45 || me.Down != 70 {
 		t.Fatal("incorrect cross-server charge", me, err)
@@ -173,7 +177,7 @@ func TestLinksRecoverLostCreateAndEnforceLimit(t *testing.T) {
 	}
 	u := c.Users[0]
 	userAction(t, s, c, "userRetry", jsonObj{"id": u.ID}, true)
-	e := c.Links[0]
+	e := c.Profiles[0].Edges[0]
 	if c.Users[0].Panels[e.hop()].Record != u.Panels[e.hop()].Record {
 		t.Fatal("retry changed transit identity")
 	}

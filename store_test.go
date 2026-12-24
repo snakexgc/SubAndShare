@@ -16,6 +16,8 @@ func TestVaultRejectsUnsupportedConfig(t *testing.T) {
 	}{
 		{"unknown field", storageKey, `{"OldConfig":true}`},
 		{"missing panels", storageKey, `{"Users":[{"ID":"user"}]}`},
+		{"missing rule", storageKey, `{"Profiles":[{"id":"default"}],"Users":[{"ID":"user","ProfileID":"other","Panels":{}}]}`},
+		{"ambiguous rules", storageKey, `{"Profiles":[{"id":"default"}],"Links":[]}`},
 		{"old storage key", []byte("config-v0"), `{}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

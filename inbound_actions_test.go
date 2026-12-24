@@ -17,7 +17,10 @@ import (
 func setupInboundPanels(t *testing.T, wrap func(string, http.Handler) http.Handler) (*server, config) {
 	t.Helper()
 	s := newSecurityServer(t)
-	var c config
+	c, err := s.load()
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, name := range []string{"a", "b", "c"} {
 		guid := "panel-" + name
 		next := previewPanels()
@@ -84,7 +87,7 @@ func TestInboundActionsArePanelLocal(t *testing.T) {
 		!b[0].Enable || b[0].Port != other[0].Port || b[1].NodeID != 0 || b[1].Port != input.Port {
 		t.Fatal("create, update or toggle crossed panel boundaries")
 	}
-	c.Links = []linkEdge{{ID: "a-direct", MachineID: "a", InboundID: 1, ExitID: "a", OutboundTag: "direct"}}
+	c.Profiles[0].Edges = []linkEdge{{ID: "a-direct", MachineID: "a", InboundID: 1, ExitID: "a", OutboundTag: "direct"}}
 	run("inboundDelete", jsonObj{"machineId": "a", "id": 1}, false)
 	run("inboundDelete", jsonObj{"machineId": "b", "id": 1}, true)
 	if a, b := list("a"), list("b"); len(a) != 1 || a[0].ID != 1 || len(b) != 1 || b[0].ID == 1 {

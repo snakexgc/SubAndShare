@@ -1,4 +1,4 @@
-import { api, state, hasGrant, inboundKey, esc, icon, toast, modal, confirmAction, size, on, copy } from './ui.js'
+import { api, state, hasGrant, inboundKey, esc, icon, modal, confirmAction, size, on, copy } from './ui.js'
 
 const GiB = 1024 ** 3
 const dateFormat = new Intl.DateTimeFormat('zh-CN', {
@@ -18,11 +18,14 @@ function loginStatus(u) {
 }
 
 const loginLabels = { none: '未绑定', active: '用户账号', admin: '我的订阅' }
+const profileName = id => state.profiles.find(p => p.id === id)?.name || '未知规则'
+const bindingInvite = u => state.invites.find(i => i.userId === u.id)
+const inviteURL = i => new URL(i.link, location.origin).href
 
 function accountLink(u) {
   const status = loginStatus(u)
   if (u.pending && status === 'none') return ''
-  const label = status === 'none' ? '绑定账号' : '管理账号'
+  const label = status === 'none' ? (bindingInvite(u) ? '查看邀请' : '绑定账号') : '管理账号'
   const text = status === 'none' ? label : status === 'admin' ? loginLabels.admin : u.account.username
   return `<button type="button" class="link account-link" data-action="userAccount" data-id="${esc(u.id)}"
     aria-label="${label} · ${esc(u.name)}" title="${label} · ${esc(text)}">${icon(status === 'admin' ? 'crown' : 'user')}<span>${esc(text)}</span></button>`
@@ -31,6 +34,7 @@ function accountLink(u) {
 function row(u) {
   const [label, color] = status(u)
   const used = u.up + u.down
+  const profile = esc(profileName(u.profileId))
   const servers = new Set(u.grants.map(g => g.machineId))
   const names = u.grants.map(g => {
     const m = state.machines.find(m => m.id === g.machineId)
@@ -45,10 +49,12 @@ function row(u) {
     <td><strong title="${esc(u.name)}">${esc(u.name)}</strong>${accountLink(u)}</td>
     <td><span class="tag ${color}">${label}</span>${u.pending ? `<div class="hint">${esc(u.pending)}</div>` : ''}
       ${u.error ? `<div class="hint warning">${esc(u.error)}</div>` : ''}</td>
-    <td title="${esc(names)}">${servers.size} 台服务器 · ${u.nodeCount} 个节点<div class="muted">${u.monthly ? '每月 1 日重置' : '累计流量'}</div></td>
+    <td title="${esc(names)}"><strong title="${profile}">${profile}</strong>
+      <div class="muted">${servers.size} 台服务器 · ${u.nodeCount} 个节点</div></td>
     <td title="上传 ${size(u.up)} · 下载 ${size(u.down)}">
       ${size(used)} <span class="muted">/ ${u.total ? size(u.total) : '不限'}</span>
       ${u.total ? `<br><progress aria-label="已用流量" max="${u.total}" value="${Math.min(used, u.total)}"></progress>` : ''}
+      <div class="muted">${u.monthly ? '每月 1 日重置' : '累计流量'}</div>
     </td>
     <td>${u.expiryTime ? dateFormat.format(u.expiryTime) : '永久'}</td>
     <td><div class="actions">
@@ -76,19 +82,52 @@ function userRows(users) {
   return users.map(row).join('') || '<tr><td colspan="6" class="empty">暂无符合条件的用户</td></tr>'
 }
 
+function pendingInvites() {
+  if (!state.invites.length) return ''
+  return `<details class="card invite-list" open>
+    <summary>待使用邀请（${state.invites.length}）<span class="hint">每条链接仅可注册一个账号</span></summary>
+    <ul>${state.invites.map(i => `<li>
+      <div><strong>${esc(i.name || '以用户名作为显示名称')}</strong> ${i.userId ? '<span class="tag blue">绑定已有订阅</span>' : ''}
+        <div class="hint">生成于 ${dateFormat.format(i.createdAt)}</div></div>
+      <div>${esc(profileName(i.profileId))} · ${i.total ? size(i.total) : '流量不限'}${i.monthly ? ' · 每月重置' : ''}
+        <div class="hint">${i.expiryTime ? dateFormat.format(i.expiryTime) + ' 到期' : '无到期时间'}</div></div>
+      <div class="actions">
+        <button class="link" data-action="inviteCopy" data-id="${esc(i.id)}">${icon('copy')}复制邀请链接</button>
+        <button class="link" data-action="inviteRevoke" data-id="${esc(i.id)}">撤销</button>
+      </div></li>`).join('')}</ul>
+  </details>`
+}
+
+on('inviteCopy', b => {
+  const invite = state.invites.find(i => i.id === b.dataset.id)
+  if (invite) return copy(inviteURL(invite), '邀请链接')
+})
+on('inviteRevoke', b => {
+  const invite = state.invites.find(i => i.id === b.dataset.id)
+  if (!invite) return
+  confirmAction('撤销邀请', `确定撤销${invite.name ? '「' + esc(invite.name) + '」的' : ''}邀请链接？撤销后无法再通过此链接注册。`,
+    '撤销邀请', async () => {
+      await api('inviteRevoke', { id: invite.id })
+      return '邀请已撤销'
+    })
+})
+
 export function renderUsers() {
   if (!state.machines.some(m => m.id === serverFilter)) serverFilter = ''
   if (!state.users.length && !serverFilter) {
-    const hint = '创建账号和流量额度后，用户会自动获得链路规则中的节点。'
-    return `<section class="card"><div class="empty">${icon('user')}<h3>暂无订阅用户</h3>${hint}</div></section>`
+    const hint = '点击「邀请用户」分配链路规则和流量。对方通过邀请链接注册后，会显示在这里。'
+    return `${pendingInvites()}<section class="card"><div class="empty">${icon('user')}<h3>暂无订阅用户</h3>${hint}</div></section>`
   }
   const users = usersOnServer()
-  return `<section class="card" id="users-table">
+  return `${pendingInvites()}<section class="card" id="users-table">
     <div class="toolbar">
       <div class="search">${icon('search')}<input type="search" placeholder="显示名称或登录用户名" aria-label="搜索用户"></div>
       <select name="server" aria-label="按服务器筛选"><option value="">全部服务器</option>
         ${state.machines.map(m => `<option value="${esc(m.id)}" ${m.id === serverFilter ? 'selected' : ''}>${esc(m.name)}</option>`).join('')}
       </select>
+      ${state.profiles.length > 1 ? `<select name="profile" aria-label="按链路规则筛选"><option value="">全部链路规则</option>
+        ${state.profiles.map(p => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('')}
+      </select>` : ''}
       <select name="status" aria-label="按用户状态筛选"><option value="">全部状态</option>
         ${['已启用','已停用','已到期','已耗尽','待处理'].map(s => `<option>${s}</option>`).join('')}
       </select>
@@ -99,7 +138,7 @@ export function renderUsers() {
       <span class="muted" aria-live="polite">${users.length} 位用户</span>
     </div>
     <div class="table-wrap"><table>
-      <thead><tr><th>用户 / 登录账号</th><th>状态</th><th>链路范围</th><th>已用 / 总流量</th><th>到期时间</th><th>操作</th></tr></thead>
+      <thead><tr><th>用户 / 登录账号</th><th>状态</th><th>链路规则</th><th>已用 / 总流量</th><th>到期时间</th><th>操作</th></tr></thead>
       <tbody>${userRows(users)}</tbody>
     </table></div>
   </section>`
@@ -110,10 +149,12 @@ function filterUsers(table) {
   serverFilter = table.querySelector('[name=server]').value
   const filter = table.querySelector('[name=status]').value
   const login = table.querySelector('[name=login]').value
+  const profile = table.querySelector('[name=profile]')?.value
   const users = usersOnServer().filter(u => (!filter || status(u)[0] === filter) &&
+    (!profile || u.profileId === profile) &&
     (!login || loginStatus(u) === login) &&
     [u.name, u.account.username].some(s => s.toLowerCase().includes(query)))
-  table.querySelector('[data-action=users-reset]').hidden = !(serverFilter || query || filter || login)
+  table.querySelector('[data-action=users-reset]').hidden = !(serverFilter || profile || query || filter || login)
   table.querySelector('[aria-live]').textContent = `${users.length} 位用户`
   table.querySelector('tbody').innerHTML = userRows(users)
 }
@@ -136,57 +177,71 @@ function localTime(ms) {
   return new Date(ms - d.getTimezoneOffset() * 60000).toISOString().slice(0,16)
 }
 
-export function openUser() {
-  editUser()
-}
+export const openInvite = () => subscriptionForm(null)
+export const openOwner = () => subscriptionForm(null, true)
 
-function editUser(u) {
+function subscriptionForm(u, owner = false) {
+  const inviting = !u && !owner
+  const defaultName = owner ? state.adminUsername : u?.account.username || u?.name || ''
   const expiry = localTime(u?.expiryTime)
   const form = modal({
-    title: u ? '编辑用户' : '创建用户',
-    submit: u ? '保存更改' : '创建用户',
+    title: inviting ? '邀请用户' : owner ? '添加我的订阅' : '编辑用户',
+    submit: inviting ? '生成邀请链接' : owner ? '添加订阅' : '保存更改',
     wide: true,
     body: `<div class="form-grid">
-      ${u ? '' : accountFields()}
+      ${inviting ? '<p class="hint full">对方通过链接自行设置用户名和密码，注册后自动启用。每条链接仅限一人使用，订阅到期或撤销邀请后失效。</p>' : ''}
+      ${owner ? `<p class="hint full">订阅将绑定管理员账号「${esc(state.adminUsername)}」，可在「我的节点」查看。</p>` : ''}
       <label>显示名称<input name="displayName" value="${esc(u?.name || '')}" placeholder="选填，默认使用登录用户名" autocomplete="off"></label>
       <label>共享总流量（GiB）<input type="number" name="quota" min="0" step="any" required value="${u ? u.total / GiB : ''}" placeholder="填 0 表示不限"></label>
-      <label>到期时间（本地时间）<input type="datetime-local" name="expiry" value="${expiry}"></label>
+      <label class="full">链路规则<select name="profileId" required>
+        ${state.profiles.map(p => `<option value="${esc(p.id)}" ${p.id === (u?.profileId || 'default') ? 'selected' : ''}>${esc(p.name)} · ${p.nodeCount} 个节点</option>`).join('')}
+      </select><span class="hint" data-scope></span></label>
+      <label>订阅到期时间（本地时间）<input type="datetime-local" name="expiry" value="${expiry}"></label>
       <div><div class="hint">留空表示永久有效</div><div class="actions">
         <button type="button" data-days="30">+30 天</button>
         <button type="button" data-days="90">+90 天</button>
         <button type="button" data-days="0">永久</button>
       </div></div>
       <div class="full user-options">
-        <label><input type="checkbox" name="enable" ${!u || u.enable ? 'checked' : ''}>启用用户</label>
+        ${inviting ? '' : `<label><input type="checkbox" name="enable" ${!u || u.enable ? 'checked' : ''}>启用用户</label>`}
         <label><input type="checkbox" name="monthly" ${!u || u.monthly ? 'checked' : ''}>每月 1 日重置流量</label>
       </div>
       <p class="hint full">按本服务时区重置流量，到期时间不变。取消勾选后用量持续累计。</p>
-      <div class="full hint">所有用户共享「链路规则」中的节点。每条连线对应一个节点，跨服务器节点的流量按两倍扣除。</div>
+      ${u && bindingInvite(u) ? '<p class="hint full warning">修改此订阅的授权后，原来的绑定邀请会失效，请重新生成邀请链接。</p>' : ''}
     </div>`,
     onSubmit: async f => {
       const values = new FormData(f)
-      const account = u ? { id: u.id } : readAccount(f)
-      const username = u ? u.account.username : account.forAdmin ? state.adminUsername : account.username
-      const name = values.get('displayName').trim() || username || u?.name
+      const name = values.get('displayName').trim() || defaultName
+      const profileId = values.get('profileId')
       const quota = Number(values.get('quota'))
       const total = Math.round(quota * GiB)
       const value = values.get('expiry')
       const expiryTime = value && value === expiry ? u.expiryTime : (value ? new Date(value).getTime() : 0)
-      const enable = values.has('enable')
-      if (!name || Array.from(name).length > 64) throw new Error('显示名称需为 1 至 64 个字符')
+      const enable = inviting || values.has('enable')
+      if (Array.from(name).length > 64) throw new Error('显示名称最多 64 个字符')
       if (!Number.isSafeInteger(total) || quota < 0 || (quota > 0 && !total)) throw new Error('请检查流量额度')
       if (!Number.isFinite(expiryTime) || expiryTime < 0 || (enable && expiryTime && expiryTime <= Date.now())) {
-        throw new Error('启用用户时请设置未来的到期时间，或留空表示永久')
+        throw new Error('请设置未来的到期时间，或留空表示永久')
       }
       const monthly = values.has('monthly')
-      await api('userSave', { ...account, name, input: { total, expiryTime, enable, monthly } })
-      if (!u) serverFilter = ''
-      if (account.forAdmin) return '已添加到「我的节点」'
-      if (!u && f.isConnected) receipt(account, enable)
-      return u ? '用户已更新' : '用户已创建'
+      const input = { total, expiryTime, monthly }
+      if (inviting) return createInvite(f, { name, profileId, input })
+      const account = owner ? { forAdmin: true } : { id: u.id }
+      await api('userSave', { ...account, name, profileId, input: { ...input, enable } })
+      if (owner) serverFilter = ''
+      return owner ? '已添加到「我的节点」' : '用户已更新'
     }
   })
-  if (!u) bindAccount(form)
+  const select = form.elements.profileId
+  const hint = form.querySelector('[data-scope]')
+  select.onchange = () => {
+    const profile = state.profiles.find(p => p.id === select.value)
+    const changed = u && u.profileId !== select.value
+    hint.textContent = (!profile?.nodeCount ? '此规则暂无节点。' : '') +
+      (changed ? '保存后将切换到所选规则，移除的节点会失效，已用流量保留。' : '仅分配所选规则中的节点。跨服务器节点按两倍流量扣除。')
+    hint.classList.toggle('warning', !profile?.nodeCount || !!changed)
+  }
+  select.onchange()
   form.querySelectorAll('[data-days]').forEach(b => b.addEventListener('click', () => {
     const field = form.elements.expiry
     const start = Math.max(Date.now(), new Date(field.value).getTime() || 0)
@@ -197,7 +252,10 @@ function editUser(u) {
 }
 
 const findUser = b => state.users.find(u => u.id === b.dataset.id)
-on('userEdit', b => editUser(findUser(b)))
+on('userEdit', b => {
+  const u = findUser(b)
+  if (u) subscriptionForm(u)
+})
 on('userCopy', b => {
   const u = findUser(b)
   if (u && status(u)[0] === '已启用') return copy(u.link)
@@ -211,7 +269,6 @@ function done(form) {
 function loginField(key, label, editable = false) {
   const password = key === 'password'
   const id = 'login-' + key
-  const copyButton = !editable || password
   return `<div class="login-field">
     <label for="${id}">${label}</label>
     <div>
@@ -220,7 +277,7 @@ function loginField(key, label, editable = false) {
         ${editable ? 'required' : 'readonly'} ${editable && password ? 'placeholder="至少 10 个字节"' : ''}>
       ${password && editable ? `<button type="button" class="link" data-generate>${icon('refresh')}随机</button>` : ''}
       ${password ? `<button type="button" class="icon" data-show title="显示密码" aria-label="显示密码">${icon('eye')}</button>` : ''}
-      ${copyButton ? `<button type="button" class="icon" data-copy="${key}" title="复制${label}" aria-label="复制${label}">${icon('copy')}</button>` : ''}
+      <button type="button" class="icon" data-copy="${key}" title="复制${label}" aria-label="复制${label}">${icon('copy')}</button>
     </div>
   </div>`
 }
@@ -259,51 +316,62 @@ function bindLoginFields(form) {
   }
 }
 
-function accountFields() {
-  const mine = state.users.find(u => loginStatus(u) === 'admin')
-  return `<section class="full account-fields">
-    <div class="plan"><strong>登录账号</strong><label>
-      <input type="checkbox" name="forAdmin" ${mine ? 'disabled' : ''}>作为我的订阅
-    </label></div>
-    ${mine ? `<p class="hint">管理员账号已绑定「${esc(mine.name)}」，如需更换，请先解除绑定。</p>` : ''}
-    <fieldset data-login>
-      ${loginField('username', '登录用户名', true)}
-      ${loginField('password', '登录密码', true)}
-    </fieldset>
-    <p class="hint" data-mine hidden>使用管理员账号「${esc(state.adminUsername)}」登录后，可在「我的节点」中查看本订阅。</p>
-    <span class="hint" role="status"></span>
-  </section>`
-}
-
-function bindAccount(form) {
+function showInvite(invite, enabled) {
+  const form = modal({
+    title: '邀请链接', submit: '完成', onSubmit: done,
+    body: `<div class="login-fields">
+      <p class="hint">请将链接私下发送给受邀人。链接只能注册一个账号，订阅到期或撤销邀请后失效。</p>
+      ${loginField('link', '邀请链接')}
+      ${enabled ? '' : '<p class="hint warning">该订阅已停用。注册后需先启用用户才能登录。</p>'}
+      <span class="hint" role="status"></span>
+    </div>`
+  })
+  form.querySelector('footer [data-action=dismiss]').hidden = true
+  form.elements.link.value = inviteURL(invite)
   bindLoginFields(form)
-  const {forAdmin} = form.elements
-  const login = form.querySelector('[data-login]')
-  forAdmin.onchange = () => {
-    login.disabled = login.hidden = forAdmin.checked
-    form.querySelector('[data-mine]').hidden = !forAdmin.checked
-    form.querySelector('[role=status]').textContent = ''
-  }
-  forAdmin.onchange()
+  form.elements.link.select()
 }
 
-function readAccount(form) {
-  if (form.elements.forAdmin?.checked) return { forAdmin: true }
-  const username = form.elements.username.value
-  const password = form.elements.password.value
-  if (!username || username !== username.trim() || Array.from(username).length > 64 || /\p{Cc}/u.test(username)) {
-    throw new Error('登录用户名需为 1 至 64 个字符，不能有首尾空格或控制字符')
+async function createInvite(form, input, enabled = true) {
+  const invite = await api('inviteCreate', input)
+  if (form.isConnected) showInvite(invite, enabled)
+  return '邀请链接已生成'
+}
+
+function assignAccount(u) {
+  const invite = bindingInvite(u)
+  if (invite) return showInvite(invite, u.enable)
+  const mine = state.users.some(member => loginStatus(member) === 'admin')
+  const expired = u.expiryTime && u.expiryTime <= Date.now()
+  const form = modal({
+    title: '绑定账号', submit: '生成邀请链接',
+    body: `<div class="login-fields">
+      <p>为订阅「${esc(u.name)}」生成一次性邀请链接。受邀人注册后将绑定此订阅，原订阅链接、流量和到期时间保持不变。</p>
+      ${expired ? '<p class="hint warning">订阅已到期。请先编辑用户延长有效期，再生成邀请。</p>' : ''}
+      ${mine ? '' : '<div class="user-options"><label><input type="checkbox" name="forAdmin">绑定到我的管理员账号</label></div>'}
+    </div>`,
+    onSubmit: async f => {
+      if (!f.elements.forAdmin?.checked) return createInvite(f, { userId: u.id }, u.enable)
+      await api('accountSet', { id: u.id, forAdmin: true })
+      return '已添加到「我的节点」'
+    }
+  })
+  const submit = form.querySelector('[type=submit]')
+  const owner = form.elements.forAdmin
+  const update = () => {
+    if (form.hasAttribute('aria-busy')) return
+    submit.disabled = expired && !owner?.checked
+    submit.textContent = owner?.checked ? '绑定到我的账号' : '生成邀请链接'
   }
-  const length = new TextEncoder().encode(password).length
-  if (!password.trim() || length < 10 || length > 256) throw new Error('登录密码需要 10 至 256 个字节，不能全为空白')
-  return { username, password }
+  if (owner) owner.onchange = update
+  update()
 }
 
 // Show newly assigned credentials only in this dialog. They are never added
 // to the subscriber list or written to browser storage.
-function receipt(account, enabled, title = '账号已创建') {
+function passwordReceipt(account, enabled) {
   const form = modal({
-    title, submit: '完成', onSubmit: done,
+    title: '密码已重设', submit: '完成', onSubmit: done,
     body: `<div class="login-fields">
       <p class="hint">${enabled ? '用户可使用以下账号登录，查看已授权的节点和订阅。' : '当前用户已停用，启用后即可登录。'}</p>
       ${loginField('link', '登录地址')}
@@ -320,22 +388,6 @@ function receipt(account, enabled, title = '账号已创建') {
   bindLoginFields(form)
 }
 
-function assignAccount(u) {
-  const form = modal({
-    title: '绑定账号', submit: '确认绑定',
-    body: `<p class="hint">为订阅「${esc(u.name)}」设置登录账号。原订阅链接、流量和到期时间保持不变。</p>${accountFields()}`,
-    onSubmit: async f => {
-      const account = readAccount(f)
-      await api('accountSet', { id: u.id, ...account })
-      if (account.forAdmin) return '已添加到「我的节点」'
-      if (f.isConnected) receipt(account, u.enable, '账号已绑定')
-      return '账号已绑定'
-    }
-  })
-  bindAccount(form)
-  form.elements.username.value = u.name
-}
-
 function resetPassword(u) {
   const form = modal({
     title: '重设密码', submit: '保存新密码',
@@ -346,9 +398,11 @@ function resetPassword(u) {
       <span class="hint" role="status"></span>
     </div>`,
     onSubmit: async f => {
-      const account = readAccount(f)
-      await api('accountPassword', { id: u.id, password: account.password })
-      if (f.isConnected) receipt(account, u.enable, '密码已重设')
+      const password = f.elements.password.value
+      const length = new TextEncoder().encode(password).length
+      if (!password.trim() || length < 10 || length > 256) throw new Error('登录密码需要 10 至 256 个字节，不能全为空白')
+      await api('accountPassword', { id: u.id, password })
+      if (f.isConnected) passwordReceipt({ username: u.account.username, password }, u.enable)
       return '密码已重设'
     }
   })

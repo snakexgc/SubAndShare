@@ -15,7 +15,7 @@ func (s *server) manageOutbound(ctx context.Context, c config, action string, b 
 	if err != nil {
 		return nil, err
 	}
-	for _, e := range c.Links {
+	for e := range c.allEdges() {
 		if e.ExitID == req.MachineID {
 			req.Protected = append(req.Protected, e.OutboundTag)
 		}

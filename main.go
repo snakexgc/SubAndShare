@@ -92,7 +92,7 @@ func (s *server) api(w http.ResponseWriter, r *http.Request) {
 	// Only authentication and the subscriber's limited view are available
 	// without an administrator session. Never trust a client-supplied role.
 	switch action {
-	case "auth", "setup", "login", "logout", "member/me", "member/password", "member/rotate":
+	case "auth", "setup", "login", "logout", "inviteCheck", "register", "member/me", "member/password", "member/rotate":
 		s.accountAPI(w, r, action)
 		return
 	}
@@ -183,7 +183,7 @@ func (s *server) share(w http.ResponseWriter, r *http.Request) {
 		if subtle.ConstantTimeCompare([]byte(key), []byte(u.Key)) != 1 {
 			continue
 		}
-		if c.LinksPending || u.Pending != "" || !u.Desired.Enable || (u.Desired.ExpiryTime > 0 && time.Now().UnixMilli() >= u.Desired.ExpiryTime) {
+		if c.syncing(u) || u.Pending != "" || !u.Desired.Enable || (u.Desired.ExpiryTime > 0 && time.Now().UnixMilli() >= u.Desired.ExpiryTime) {
 			break
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
@@ -223,13 +223,13 @@ func (s *server) share(w http.ResponseWriter, r *http.Request) {
 }
 
 func sameGrant(u, f subscriber) bool {
-	return u.ID == f.ID && u.Key == f.Key && f.Pending == "" && f.Desired.Enable &&
+	return u.ID == f.ID && u.Key == f.Key && u.ProfileID == f.ProfileID && f.Pending == "" && f.Desired.Enable &&
 		u.Month == f.Month && u.Capped == f.Capped && u.Carried == f.Carried && u.Desired == f.Desired &&
 		reflect.DeepEqual(u.Panels, f.Panels)
 }
 
 func samePanels(a, b config, u subscriber) bool {
-	if b.LinksPending || !slices.Equal(a.Links, b.Links) {
+	if b.syncing(u) || !slices.Equal(a.edgesFor(u), b.edgesFor(u)) {
 		return false
 	}
 	for _, binding := range u.Panels {
@@ -245,6 +245,9 @@ func samePanels(a, b config, u subscriber) bool {
 func (s *server) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET "+subscriptionPath, s.share)
+	mux.HandleFunc("GET /register", func(w http.ResponseWriter, r *http.Request) {
+		http.ServeFileFS(w, r, assets, "web/index.html")
+	})
 	s.portalRoutes(mux)
 	mux.Handle("POST /api/{action...}", http.NewCrossOriginProtection().Handler(http.HandlerFunc(s.api)))
 	web, _ := fs.Sub(assets, "web")

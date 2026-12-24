@@ -33,7 +33,7 @@ export function size(n){
  while(n>=1024 && unit<5){unit++; n/=1024}
  return `${Number(n.toFixed(2))} ${['B','KiB','MiB','GiB','TiB','PiB'][unit]}`
 }
-export const state={machines:[],inbounds:[],users:[]}
+export const state={machines:[],inbounds:[],users:[],profiles:[],invites:[]}
 // Panel-local inbound numbers can repeat on every server.
 export const inboundKey=({machineId,id})=>machineId+':'+id
 export const hasGrant=(user,machineId)=>user.grants.some(g=>g.machineId===machineId)
@@ -62,7 +62,7 @@ export function clearState(){
  stamp++
  dialog.close()
  dialog.replaceChildren()
- Object.assign(state,{machines:[],users:[],inbounds:[],publicURL:'',portalURL:'',adminUsername:'',linksPending:false})
+ Object.assign(state,{machines:[],users:[],inbounds:[],profiles:[],invites:[],publicURL:'',portalURL:'',adminUsername:'',linksPending:false})
 }
 export async function refresh(){
  const id=++stamp
@@ -80,10 +80,10 @@ export function toast(message){
  el.hidden=false
  tick=setTimeout(()=>el.hidden=true,4300)
 }
-export async function copy(value){
- try{await navigator.clipboard.writeText(value);toast('已复制订阅链接')}
+export async function copy(value,label='订阅链接'){
+ try{await navigator.clipboard.writeText(value);toast('已复制'+label)}
  catch{
-  const f=modal({title:'订阅链接',body:`<label>请手动复制<input readonly value="${esc(value)}"></label>`,submit:'完成',onSubmit:()=>{}})
+  const f=modal({title:label,body:`<label>请手动复制<input readonly value="${esc(value)}"></label>`,submit:'完成',onSubmit:()=>{}})
   f.querySelector('input').select()
  }
 }
@@ -109,7 +109,7 @@ export function modal({title,body,submit,onSubmit,wide=false,afterSave=refresh})
    const result=await onSubmit(form)
    if(result===false)return
    if(dialog.contains(form)){dialog.close();dialog.replaceChildren()}
-   toast(typeof result==='string'?result:'操作已完成')
+   if(!dialog.open)toast(typeof result==='string'?result:'操作已完成')
    await afterSave()
   }catch(e){
    msg.textContent=e.message

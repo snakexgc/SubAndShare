@@ -151,7 +151,10 @@ func TestRelayForward(t *testing.T) {
 	}
 	defer v.db.Close()
 	s := newServer(v)
-	var c config
+	c, err := s.load()
+	if err != nil {
+		t.Fatal(err)
+	}
 	a, _, _ := forwardPanel(t, s, &c, "forward-a.test", os.Getenv("SAS_FORWARD_A"), "forward-a.test")
 	b, local, exitIP := forwardPanel(t, s, &c, "forward-b.test", os.Getenv("SAS_FORWARD_B"), "transit-b.test")
 	// Keep the stock direct outbound and its private-range block intact.
@@ -162,13 +165,13 @@ func TestRelayForward(t *testing.T) {
 	ob := jsonObj{"tag": "fixture-only", "protocol": "freedom", "settings": jsonObj{"finalRules": allow}}
 	labManage(t, s, &c, "outboundSave", jsonObj{"machineId": b.machine.ID, "version": view.Version, "value": ob}, nil)
 	inventory := s.linkInventory(t.Context(), c)
-	labManage(t, s, &c, "linksSave", jsonObj{"version": inventory.Version, "edges": []linkEdge{
+	labManage(t, s, &c, "linksSave", jsonObj{"version": inventory.Version, "profileId": defaultProfile, "edges": []linkEdge{
 		{MachineID: a.machine.ID, InboundID: a.row.ID, ExitID: b.machine.ID, OutboundTag: "fixture-only"},
 	}}, nil)
 	for _, name := range []string{"forward-user", "other-user"} {
-		labManage(t, s, &c, "userSave", jsonObj{"username": name, "password": random(16), "input": userPolicy{Enable: true, Total: 1 << 30}}, nil)
+		registerTestMember(t, s, &c, name, userPolicy{Total: 1 << 30}, 200)
 	}
-	e := c.Links[0]
+	e := c.Profiles[0].Edges[0]
 	u, other := c.Users[0], c.Users[1]
 	if e.TransitID != b.row.ID || len(u.Panels) != 2 || len(other.Panels) != 2 || other.Panels[e.hop()].UUID == u.Panels[e.hop()].UUID {
 		t.Fatal("invalid dedicated transit identities")

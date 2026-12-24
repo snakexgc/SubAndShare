@@ -49,6 +49,7 @@ type panelBinding struct {
 
 type subscriber struct {
 	ID, Name, Key string
+	ProfileID     string
 	Desired       userPolicy
 	Pending       string
 	Account       portalAccount
@@ -61,15 +62,17 @@ type subscriber struct {
 }
 
 type config struct {
-	AdminUsername string
-	Salt, Hash    []byte
-	Machines      []machine
-	Users         []subscriber
-	Links         []linkEdge
-	LinkMachines  []string
-	LinksPending  bool
-	LinksError    string
-	PublicURL     string
+	AdminUsername  string
+	Salt, Hash     []byte
+	Machines       []machine
+	Users          []subscriber
+	Profiles       []linkProfile
+	Invites        []invitation
+	LinkMachines   []string // panels awaiting a routing update, including retired paths
+	LinksPending   bool
+	PendingProfile string
+	LinksError     string
+	PublicURL      string
 }
 
 func (c config) machine(id string) (machine, bool) {
@@ -82,7 +85,7 @@ func (c config) machine(id string) (machine, bool) {
 }
 
 func (c config) granted(machineID string, id int) bool {
-	for _, r := range c.Links {
+	for r := range c.allEdges() {
 		if r.MachineID == machineID && r.InboundID == id || r.ExitID == machineID && r.TransitID == id {
 			return true
 		}
@@ -194,7 +197,10 @@ func openVault(dir string) (*vault, error) {
 var storageKey = []byte("config-v1")
 
 func (v *vault) load() (config, error) {
-	var c config
+	var data struct {
+		config
+		Links []linkEdge // the original single graph, read only on upgrade
+	}
 	err := v.db.View(func(tx *bolt.Tx) error {
 		b := tx.Bucket([]byte("sas"))
 		if b == nil {
@@ -210,17 +216,32 @@ func (v *vault) load() (config, error) {
 		}
 		dec := json.NewDecoder(bytes.NewReader(raw))
 		dec.DisallowUnknownFields()
-		if err := dec.Decode(&c); err != nil {
+		if err := dec.Decode(&data); err != nil {
 			return fmt.Errorf("数据库结构与当前版本不匹配: %w", err)
-		}
-		for _, u := range c.Users {
-			if u.Panels == nil {
-				return errors.New("数据库结构与当前版本不匹配：用户缺少链路账号集合")
-			}
 		}
 		return nil
 	})
-	return c, err
+	if err != nil {
+		return config{}, err
+	}
+	c := data.config
+	if c.Profiles == nil {
+		c.Profiles = []linkProfile{{ID: defaultProfile, Name: "默认规则", Edges: data.Links}}
+		if !c.LinksPending && !slices.ContainsFunc(c.Users, func(u subscriber) bool { return u.Pending != "" }) {
+			c.LinkMachines = nil
+		}
+		for i := range c.Users {
+			if c.Users[i].ProfileID == "" {
+				c.Users[i].ProfileID = defaultProfile
+			}
+		}
+	} else if data.Links != nil {
+		return config{}, errors.New("数据库结构与当前版本不匹配：存在两份链路配置")
+	}
+	if err := c.validateProfiles(); err != nil {
+		return config{}, fmt.Errorf("数据库结构与当前版本不匹配：%w", err)
+	}
+	return c, nil
 }
 
 func (v *vault) save(c config) error {

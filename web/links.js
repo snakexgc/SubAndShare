@@ -1,17 +1,14 @@
-import {api, state, esc, icon, on, confirmAction, refresh} from './ui.js'
+import {api, state, esc, icon, on, modal, confirmAction, refresh} from './ui.js'
 
 let entryFilter = ''
+let activeProfileId = 'default'
 on('openLinks', b => {
   entryFilter = b.dataset.id
   location.hash = 'links'
 })
 
 export function renderLinks() {
-  if (!state.machines.length) return `<section class="card empty first">
-    <div class="starter"><span>${icon('user')}</span><i></i><span>${icon('server')}</span><i></i><span>${icon('outbound')}</span></div>
-    <h2>先接入服务器</h2><p class="muted">接入后，即可将入站与出站连成订阅节点。</p>
-    <button data-action="create">${icon('plus')}添加服务器</button></section>`
-  return '<section class="card" id="links"><div class="empty" role="status">正在读取服务器的入站和出站…</div></section>'
+  return '<section class="card" id="links"><div class="empty" role="status">正在读取链路规则…</div></section>'
 }
 
 const cross = e => e.machineId !== e.exitId
@@ -37,13 +34,89 @@ export async function mountLinks() {
   entryFilter = ''
   try {
     const data = await api('linksGet')
-    if (root.isConnected) editor(root,data,filter)
+    if (root.isConnected) profilePicker(root,data,filter)
   } catch (err) {
     root.innerHTML = `<div class="empty" role="alert">${esc(err.message)} <button data-action="refresh">重新读取</button></div>`
   }
 }
 
-function editor(root, data, filter) {
+function profilePicker(root, data, filter) {
+  const {version,profiles} = data
+  root.innerHTML = `<div class="lk-bar lk-profiles">
+    <label>当前规则<select name="profileId" aria-describedby="lk-scope">
+      ${profiles.map(p => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('')}
+    </select></label>
+    <div class="actions">
+      <button data-op="create">${icon('plus')}新增规则</button>
+      <button data-op="rename">${icon('edit')}重命名</button>
+      <button data-op="delete" aria-label="删除规则">${icon('trash')}删除</button>
+    </div>
+    <p class="hint" id="lk-scope" aria-live="polite"></p>
+  </div><div class="lk-editor"></div>`
+  const picker = root.querySelector('select')
+  const scope = root.querySelector('#lk-scope')
+  const add = root.querySelector('[data-op=create]')
+  const rename = root.querySelector('[data-op=rename]')
+  const remove = root.querySelector('[data-op=delete]')
+  const graph = root.querySelector('.lk-editor')
+  let profile
+
+  function controls(dirty) {
+    const {userCount,inviteCount,id} = profile
+    const blocked = id === 'default' ? '默认规则不能删除' :
+      userCount || inviteCount ? '仍有用户或待使用邀请关联该规则，无法删除' : ''
+    picker.disabled = dirty || !!data.pendingProfile
+    add.disabled = rename.disabled = dirty || data.pending
+    remove.disabled = add.disabled || !!blocked
+    remove.title = blocked || '删除规则'
+    const hint = data.pendingProfile ? '当前规则同步未完成。请重试同步或修改连线后保存，完成后可切换规则。' :
+      dirty ? '请先保存或撤销连线更改，再切换或管理规则。' :
+      `${userCount} 位用户 · ${inviteCount} 份待使用邀请。可在「订阅用户」中为用户或邀请选择规则。`
+    if (scope.textContent !== hint) scope.textContent = hint
+  }
+
+  function select(id) {
+    profile = profiles.find(p => p.id === id) || profiles[0]
+    picker.value = activeProfileId = profile.id
+    if (!state.machines.length && !data.pending) {
+      controls(false)
+      graph.innerHTML = `<div class="empty first">
+        <div class="starter"><span>${icon('user')}</span><i></i><span>${icon('server')}</span><i></i><span>${icon('outbound')}</span></div>
+        <h2>先接入服务器</h2><p class="muted">接入后，即可将入站与出站连成订阅节点。</p>
+        <button data-action="create">${icon('plus')}添加服务器</button></div>`
+      return
+    }
+    editor(graph, data, filter, profile, controls)
+  }
+
+  function editName(create) {
+    const form = modal({
+      title:create ? '新增链路规则' : '重命名链路规则', submit:create ? '创建规则' : '保存名称',
+      body:`<label>规则名称<input name="profileName" required autocomplete="off" placeholder="1 至 64 个字符" value="${create?'':esc(profile.name)}"></label>
+        <p class="hint">${create?'新规则没有节点。创建后请连接入站和出站，再保存并应用。':'重命名后，已有用户和邀请仍使用这套规则。'}</p>`,
+      onSubmit:async f => {
+        const name = f.elements.profileName.value.trim()
+        if (!name || Array.from(name).length > 64) throw new Error('请填写 1 至 64 个字符的规则名称')
+        if (create) activeProfileId = (await api('linksCreate',{version,name})).id
+        else await api('linksRename',{version,profileId:profile.id,name})
+        return create ? '已创建链路规则' : '已更新规则名称'
+      }
+    })
+    form.elements.profileName.select()
+  }
+  picker.onchange = () => select(picker.value)
+  add.onclick = () => editName(true)
+  rename.onclick = () => editName(false)
+  remove.onclick = () => confirmAction('删除链路规则',
+    `确定删除「${esc(profile.name)}」及其全部连线？此操作无法撤销。`, '删除规则', async () => {
+      await api('linksDelete',{version,profileId:profile.id})
+      activeProfileId = 'default'
+      return '已删除链路规则'
+    })
+  select(data.pendingProfile || activeProfileId)
+}
+
+function editor(root, data, filter, profile, controls) {
   const machines = state.machines.map((m,i) => ({
     ...m, ...data.machines.find(x => x.id === m.id), color:i%6
   }))
@@ -53,7 +126,7 @@ function editor(root, data, filter) {
   const sourceOf = e => sources.find(r => matchSource(e,r))
   const targetOf = e => targets.find(t => matchTarget(e,t))
   const hop = id => sources.find(r => r.machineId === id && r.id === machine(id)?.firstInboundId)
-  const original = data.edges.map(({machineId,inboundId,exitId,outboundTag}) => ({machineId,inboundId,exitId,outboundTag}))
+  const original = (profile.edges || []).map(({machineId,inboundId,exitId,outboundTag}) => ({machineId,inboundId,exitId,outboundTag}))
   let edges = original.slice(), selected = null
   if (!machine(filter)) filter = ''
 
@@ -86,7 +159,7 @@ function editor(root, data, filter) {
   root.innerHTML = `<div class="lk-bar">
     <div class="lk-count" role="status"></div>
     <div class="actions">
-      <button data-op="sync">${icon('refresh')}${data.pending?'重试同步':'重新同步'}</button>
+      <button data-op="sync">${icon('refresh')}${data.pending?'重试同步':'同步全部规则'}</button>
       <button data-op="undo" disabled>撤销更改</button>
       <button class="primary" data-op="save" disabled>${icon('link')}保存并应用</button>
     </div></div>
@@ -98,7 +171,7 @@ function editor(root, data, filter) {
       <div class="lk-labels"><span>使用范围</span><span>入口服务器</span><span>入站</span><span>出站</span></div>
       <div class="lk-board">
         <svg class="lk-wires" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"></svg>
-        <div class="lk-node lk-users">${icon('user')}<span><strong>所有用户</strong><small>${state.users.length} 个账号</small></span></div>
+        <div class="lk-node lk-users" title="${esc(profile.name)}">${icon('user')}<span><strong>${esc(profile.name)}</strong><small>${profile.userCount} 位用户</small></span></div>
         ${machines.map(row).join('')}
       </div>
     </div>
@@ -141,8 +214,8 @@ function editor(root, data, filter) {
   }
 
   function update() {
-    const {added,removed} = changes()
-    const dirty = added+removed > 0
+    const dirty = edges.length !== original.length || edges.some((e,i) => key(e) !== key(original[i]))
+    controls(dirty)
     find('.lk-count').innerHTML = `<strong>${edges.length}</strong> 个节点 <span>含 ${edges.filter(cross).length} 条跨机中转</span>
       ${dirty?'<span class="tag amber">未保存</span>':''}`
     find('[data-op=sync]').disabled = dirty
@@ -218,12 +291,15 @@ function editor(root, data, filter) {
 
   function apply(sync) {
     const {added,removed} = changes()
-    const message = sync?'按已保存的连线重新核对所有用户的入口、中转账号和路由规则。':
-      `新增 ${added} 条，移除 ${removed} 条。保存后，所有用户将获得 ${edges.length} 个节点。${removed?'移除的节点将停止服务。':''}`
+    const change = added+removed ? `新增 ${added} 条连线，移除 ${removed} 条连线` : '调整了节点顺序'
+    const syncMessage = data.pendingProfile ? `继续同步「${esc(profile.name)}」已保存的入口、中转账号和路由规则。` :
+      '按各套规则已保存的连线，重新核对所有用户的入口、中转账号和路由规则。'
+    const message = sync ? syncMessage :
+      `「${esc(profile.name)}」${change}。保存后共 ${edges.length} 个节点，适用于 ${profile.userCount} 位用户和 ${profile.inviteCount} 份待使用邀请。${removed?'移除的节点将停止服务。':''}`
     confirmAction(sync?'重新同步链路':'应用链路规则',message,sync?'重新同步':'保存并应用',async() => {
       try {
         if (sync) await api('linksSync')
-        else await api('linksSave',{version:data.version,edges})
+        else await api('linksSave',{version:data.version,profileId:profile.id,edges})
       } catch(err) {
         // A failed panel write can leave a durable operation waiting for a retry.
         if (root.isConnected && !err.message.includes('重试')) {
@@ -291,7 +367,7 @@ function editor(root, data, filter) {
   }
   update()
   if ('ResizeObserver' in window) {
-    const observer = new ResizeObserver(() => root.isConnected ? draw() : observer.disconnect())
+    const observer = new ResizeObserver(() => board.isConnected ? draw() : observer.disconnect())
     observer.observe(board)
   }
 }

@@ -118,11 +118,11 @@ func TestMemberSelfService(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, u := range c.Users {
-		p, err := f.server.verifiedPanel(t.Context(), c, c.Links[0].MachineID)
+		p, err := f.server.verifiedPanel(t.Context(), c, c.Profiles[0].Edges[0].MachineID)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := p.Do(t.Context(), "POST", "/clients/updateTraffic/"+u.Panels[c.Links[0].ID].Record.Email, jsonObj{"upload": 41, "download": 65}, nil); err != nil {
+		if err := p.Do(t.Context(), "POST", "/clients/updateTraffic/"+u.Panels[c.Profiles[0].Edges[0].ID].Record.Email, jsonObj{"upload": 41, "download": 65}, nil); err != nil {
 			t.Fatal(err)
 		}
 	}

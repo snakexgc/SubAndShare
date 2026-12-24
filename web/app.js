@@ -1,6 +1,6 @@
 import {api, state, esc, icon, toast, modal, refresh, on, connect, clearState} from './ui.js'
 import {renderInbounds,openInbound} from './inbounds.js'
-import {renderUsers,openUser} from './users.js'
+import {renderUsers,openInvite,openOwner} from './users.js'
 import {renderMachines} from './machines.js'
 import {renderOutbounds,mountOutbounds} from './outbounds.js'
 import {renderLinks,mountLinks} from './links.js'
@@ -14,16 +14,16 @@ const views={
  inbounds:['入站管理','inbound','创建入站','createIB',renderInbounds],
  outbounds:['出站管理','outbound','','',renderOutbounds],
  links:['链路规则','route','','',renderLinks],
- users:['订阅用户','user','创建用户','createUser',renderUsers],
+ users:['订阅用户','user','邀请用户','inviteUser',renderUsers],
  settings:['系统设置','settings','','',settings]
 }
 function settings(){
  return `<section class="card settings">
   <div>${icon('link')}<section><h3>订阅访问地址</h3>
-  <p class="muted">登录和订阅链接共用同一个站点。留空则使用当前站点地址。</p>
+  <p class="muted">登录、邀请和订阅链接共用同一个站点。留空则使用当前站点地址。</p>
   <code>${esc(state.publicURL || location.origin)}/login?…</code></section><button data-action="url">更改地址</button></div>
   <div>${icon('user')}<section><h3>登录地址</h3>
-  <p class="muted">在「订阅用户」中直接创建账号，节点由链路规则统一分配。所有账号登录后先进入「我的节点」，管理员可从该页进入管理后台。</p>
+  <p class="muted">在「订阅用户」中选择链路规则并生成一次性邀请链接。用户自行注册后，可在「我的节点」查看所分配的节点。</p>
   <code>${esc(siteURL())}</code></section><button data-action="copySite">复制地址</button></div>
   <div>${icon('shield')}<section><h3>管理员账号</h3>${state.adminUsername ? `<code>${esc(state.adminUsername)}</code>` : ''}
   <p class="muted">修改密码后，所有管理会话都会失效。已分享的订阅链接保持不变。</p></section><button data-action="password">修改密码</button></div>
@@ -48,7 +48,8 @@ on('password',()=>modal({title:'修改管理密码',body:`<div class="form-grid"
  submit:'修改并重新登录',onSubmit:async f=>{await api('password',Object.fromEntries(new FormData(f)));signedOut();return false}}))
 on('createIB',()=>openInbound())
 on('quickIB',b=>openInbound(b.dataset.id))
-on('createUser',()=>openUser())
+on('inviteUser',openInvite)
+on('addOwner',openOwner)
 on('logout',async()=>{await api('logout');signedOut()})
 on('refresh',async b=>{b.classList.add('rotating');await refresh()})
 let logged=false
@@ -78,6 +79,7 @@ function draw(){
  <div class="heading"><h1>${title}</h1>
  ${cta?`<div class="actions page-actions">
  ${page==='inbounds'?`<button data-action="ib-rotate" ${state.inbounds.some(r=>r.rotation)?'':'disabled'}>${icon('refresh')}快速轮换</button>`:''}
+ ${page==='users'&&!state.users.some(u=>u.account.status==='admin')?`<button data-action="addOwner">${icon('crown')}添加我的订阅</button>`:''}
  <button class="primary" data-action="${action}" ${page==='inbounds'&&!state.machines.length?'disabled title="请先添加服务器"':''}>${icon('plus')}${cta}</button></div>`:''}</div>
  ${body()}
  </div>
@@ -86,20 +88,33 @@ function draw(){
  if(page==='outbounds')mountOutbounds()
  if(page==='links')mountLinks()
 }
-window.addEventListener('hashchange',()=>{if(logged)draw()})
+const registrationPage = () => location.pathname === '/register'
+window.addEventListener('hashchange',()=>{
+ if(registrationPage()) boot()
+ else if(logged) draw()
+})
 
 function signedOut(){
  sessions?.postMessage('changed')
  login()
 }
 
-function login(setup=false){
+function registrationMessage(title, text){
+ document.title=title+' · SubAndShare'
+ app.innerHTML=`<main class="signin"><section class="card login">
+ ${brand}<h1>${esc(title)}</h1><p role="status">${esc(text)}</p>
+ <a href="/">返回登录页</a></section></main>`
+}
+
+function login(setup=false,token='',switching=false){
  logged=false
  clearState()
- const title=setup?'注册管理员':'账号登录'
- const hint=setup
-  ? '首个账号自动成为管理员。登录后可在管理后台创建其他账号。'
-  : '请输入用户名和密码。还没有账号？请联系管理员。'
+ const register=setup || !!token
+ const title=token?'邀请注册':setup?'注册管理员':'账号登录'
+ const hint=token
+  ? '请设置登录用户名和密码。此邀请仅可注册一个账号。'+(switching?'注册后将切换到新账号。':'')
+  : setup ? '首个账号自动成为管理员。登录后可在管理后台邀请其他用户。'
+  : '请输入用户名和密码。还没有账号？请向管理员索取邀请链接。'
  document.title=title+' · SubAndShare'
  app.innerHTML=`<main class="signin">
  <section class="login-card">
@@ -108,10 +123,11 @@ function login(setup=false){
  <form class="login" method="post">${brand}<h1>${title}</h1>
  <p class="muted">${hint}</p>
  <label>用户名<input name="username" required autocomplete="username" spellcheck="false" autocapitalize="none" placeholder="请输入用户名"></label>
- <label>密码<input name="password" type="password" required autocomplete="${setup?'new':'current'}-password" placeholder="${setup?'输入 10 至 256 字节的密码':'请输入密码'}"></label>
- ${setup?'<label>确认密码<input name="repeat" type="password" required autocomplete="new-password" placeholder="再次输入密码"></label>':''}
+ <label>密码<input name="password" type="password" required autocomplete="${register?'new':'current'}-password" placeholder="${register?'输入 10 至 256 字节的密码':'请输入密码'}"></label>
+ ${register?'<label>确认密码<input name="repeat" type="password" required autocomplete="new-password" placeholder="再次输入密码"></label>':''}
  <div role="alert" class="dialog-error" hidden></div>
- <button type="submit" class="primary">${setup?'注册并进入':'登录'}${icon('arrow')}</button>
+ <button type="submit" class="primary">${register?'注册并进入':'登录'}${icon('arrow')}</button>
+ ${token?'<a href="/">返回登录页</a>':''}
  </form></section></main>`
  const f=app.querySelector('form')
  f.onsubmit=async e=>{
@@ -128,17 +144,31 @@ function login(setup=false){
     username.focus()
     throw new Error('用户名需为 1 至 64 个字符，不能有首尾空格或控制字符。')
    }
-   if(setup && password.value!==f.elements.repeat.value)throw new Error('两次输入的密码不一致。')
-   await api(setup?'setup':'login',{username:username.value,password:password.value})
+   if(register && password.value!==f.elements.repeat.value)throw new Error('两次输入的密码不一致。')
+   const credentials={username:username.value,password:password.value}
+   if(token) {
+    credentials.token=token
+    btn.textContent='正在注册并同步订阅…'
+   }
+   const result=await api(token?'register':setup?'setup':'login',credentials)
    if(!f.isConnected)return
    f.reset()
+   if(token && (result.pending || result.disabled)){
+    history.replaceState(null,'','/')
+    return registrationMessage('注册成功',result.pending
+     ? '账号已创建。请联系管理员完成订阅同步，之后用刚设置的账号登录。'
+     : '账号已创建。请联系管理员启用订阅后再登录。')
+   }
    sessions?.postMessage('changed')
    location.replace('/portal/')
   }catch(e){
    msg.textContent=e.message
    msg.hidden=false
   }
-  finally{btn.disabled=false}
+  finally{
+   btn.disabled=false
+   if(token)btn.innerHTML='注册并进入'+icon('arrow')
+  }
  }
 }
 connect(draw,login)
@@ -151,6 +181,17 @@ async function boot(){
  try{
   const res=await api('auth')
   if(version!==bootVersion)return
+  if(registrationPage()){
+   const token=location.hash.slice(1)
+   if(!/^[0-9a-f]{64}$/.test(token))return registrationMessage('邀请链接无效','请打开管理员发送的完整邀请链接。')
+   try{
+    await api('inviteCheck',{token})
+    if(version===bootVersion)login(false,token,res.logged)
+   }catch(e){
+    if(version===bootVersion)registrationMessage('无法使用邀请',e.message)
+   }
+   return
+  }
   if(!res.logged)login(res.setup)
   else if(res.role==='admin' && adminPage())await refresh()
   else location.replace('/portal/')

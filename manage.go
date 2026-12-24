@@ -177,12 +177,12 @@ func (s *server) removeMachine(c *config, id string) error {
 	if !ok {
 		return errors.New("服务器不存在")
 	}
-	for _, e := range c.Links {
+	for e := range c.allEdges() {
 		if e.MachineID == id || e.ExitID == id {
 			return errors.New("请先删除使用此服务器的链路")
 		}
 	}
-	if c.LinksPending {
+	if c.LinksPending || slices.Contains(c.LinkMachines, id) {
 		return errors.New("请先完成链路同步")
 	}
 	for _, u := range c.Users {
@@ -257,7 +257,8 @@ func (s *server) state(ctx context.Context, c config) jsonObj {
 	for _, u := range c.Users {
 		usage := u.Carried
 		grants := []inboundRef{}
-		for _, e := range c.Links {
+		edges := c.edgesFor(u)
+		for _, e := range edges {
 			r := inboundRef{e.MachineID, e.InboundID}
 			if !slices.Contains(grants, r) {
 				grants = append(grants, r)
@@ -281,10 +282,11 @@ func (s *server) state(ctx context.Context, c config) jsonObj {
 		}
 		x := u.Desired
 		users = append(users, jsonObj{"id": u.ID, "name": u.Name, "enable": x.Enable, "monthly": x.Monthly,
-			"total": x.Total, "expiryTime": x.ExpiryTime, "grants": grants, "nodeCount": len(c.Links), "up": usage.Up, "down": usage.Down,
+			"total": x.Total, "expiryTime": x.ExpiryTime, "grants": grants, "profileId": u.ProfileID, "nodeCount": len(edges), "up": usage.Up, "down": usage.Down,
 			"link": c.subscriptionURL(u.Key), "pending": u.Pending, "error": issue, "capped": u.Capped, "account": u.Account.summary()})
 	}
-	return jsonObj{"machines": machines, "inbounds": rows, "users": users, "publicURL": c.PublicURL, "portalURL": c.PublicURL + "/", "adminUsername": c.AdminUsername, "linksPending": c.LinksPending}
+	return jsonObj{"machines": machines, "inbounds": rows, "users": users, "profiles": c.profileSummaries(), "invites": c.inviteSummaries(),
+		"publicURL": c.PublicURL, "portalURL": c.PublicURL + "/", "adminUsername": c.AdminUsername, "linksPending": c.LinksPending}
 }
 
 func (s *server) manage(ctx context.Context, c *config, action string, b []byte) (any, error) {
@@ -292,6 +294,8 @@ func (s *server) manage(ctx context.Context, c *config, action string, b []byte)
 		return s.state(ctx, *c), nil
 	}
 	switch action {
+	case "inviteCreate", "inviteRevoke":
+		return s.manageInvite(c, action, b)
 	case "accountSet", "accountRevoke", "accountPassword":
 		return s.manageAccount(c, action, b)
 	case "machineTest", "machineSave":

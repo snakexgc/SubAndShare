@@ -14,11 +14,17 @@ type portalCredentials struct {
 
 func (s *server) accountAPI(w http.ResponseWriter, r *http.Request, action string) {
 	var f portalCredentials
+	var registration registrationInput
+	var check struct{ Token string }
 	var change passwordChange
 	var dst any = &struct{}{}
 	switch action {
 	case "login", "setup":
 		dst = &f
+	case "inviteCheck":
+		dst = &check
+	case "register":
+		dst = &registration
 	case "member/password":
 		dst = &change
 	}
@@ -52,6 +58,10 @@ func (s *server) accountAPI(w http.ResponseWriter, r *http.Request, action strin
 		respond(w, 200, jsonObj{"setup": c.AdminUsername == "", "logged": ok, "role": role})
 	case "setup":
 		s.firstAdmin(w, r, f)
+	case "inviteCheck":
+		s.inviteCheck(w, check.Token)
+	case "register":
+		s.register(w, r, registration)
 	case "login":
 		s.login(w, r, f)
 	}

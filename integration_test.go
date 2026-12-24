@@ -268,20 +268,10 @@ type labAccount struct {
 
 func (a *labAccount) save(t *testing.T, s *server, c *config) {
 	t.Helper()
-	body := jsonObj{"name": a.name, "input": jsonObj{
-		"total": a.total, "monthly": a.monthly, "enable": true, "expiryTime": a.expiry,
-	}}
-	if a.key == "" {
-		body["username"], body["password"] = a.name, random(16)
-	} else {
-		body["id"] = a.user(t, *c).ID
-	}
-	labManage(t, s, c, "userSave", body, nil)
+	registerTestMember(t, s, c, a.name, userPolicy{Total: a.total, Monthly: a.monthly, ExpiryTime: a.expiry}, 200)
 	u := a.user(t, *c)
-	if a.key == "" {
-		a.key = u.Key
-	}
-	if a.key == "" || a.key != u.Key || u.Pending != "" || len(u.Panels) != len(c.Links) {
+	a.key = u.Key
+	if a.key == "" || u.Pending != "" || len(u.Panels) != len(c.edgesFor(u)) {
 		t.Fatal("incorrect saved subscription or node count")
 	}
 }
@@ -583,7 +573,10 @@ func TestNativePanels(t *testing.T) {
 	}
 	defer v.db.Close()
 	s := newServer(v)
-	c := config{}
+	c, err := s.load()
+	if err != nil {
+		t.Fatal(err)
+	}
 	var panels []*labPanel
 	for i, fixture := range []struct{ host, address, passwordEnv string }{
 		{"sas-it-a-28939", "east.example.com", "SAS_LAB_PASSWORD_A"},
@@ -688,4 +681,37 @@ func TestNativePanels(t *testing.T) {
 	checkLabQuota(t, s, &c, shared)
 	verify()
 	checkLabInventory(t, s, c, panels, accounts...)
+
+	// The second user keeps both nodes on the same panels while the first
+	// switches profiles and then receives a new single-node assignment.
+	version := func() string { return s.linkInventory(t.Context(), c).Version }
+	var profile struct{ ID string }
+	labManage(t, s, &c, "linksCreate", jsonObj{"version": version(), "name": "Single"}, &profile)
+	other := accounts[1].user(t, c)
+	east.setUsage(t, shared.user(t, c), 101, 202)
+	shared.up, shared.down = 101, 202
+	for _, i := range []int{1, 0} {
+		labManage(t, s, &c, "linksSave", jsonObj{"version": version(), "profileId": profile.ID, "edges": direct[i : i+1]}, nil)
+		if i == 1 {
+			u := shared.user(t, c)
+			labManage(t, s, &c, "userSave", jsonObj{"id": u.ID, "name": u.Name, "input": u.Desired, "profileId": profile.ID}, nil)
+		}
+		shared.panels = panels[i : i+1]
+		for j, p := range panels {
+			p.reload(t)
+			want := 1
+			if i == j {
+				want++
+			}
+			if len(p.row.Settings.Clients) != want {
+				t.Fatal("wrong native client count after switching profiles")
+			}
+			if p.direct(other).UUID != p.direct(accounts[1].user(t, c)).UUID {
+				t.Fatal("changed a client in another profile")
+			}
+		}
+		verify()
+		checkLabInventory(t, s, c, panels, accounts...)
+	}
+	t.Log("verified independent profile assignments and changes on shared panels, stable URLs and retained usage")
 }

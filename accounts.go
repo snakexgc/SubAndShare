@@ -92,8 +92,12 @@ func (s *server) manageAccount(c *config, action string, body []byte) (any, erro
 	a := &u.Account
 	switch action {
 	case "accountRevoke":
+		c.cancelBindingInvite(u.ID)
 		*a = portalAccount{}
 	case "accountSet":
+		if !f.ForAdmin {
+			return nil, errors.New("请通过邀请链接绑定普通账号")
+		}
 		if a.Active {
 			return nil, errors.New("请先解除已有的账号关联")
 		}
@@ -104,6 +108,7 @@ func (s *server) manageAccount(c *config, action string, body []byte) (any, erro
 		if err != nil {
 			return nil, err
 		}
+		c.cancelBindingInvite(u.ID)
 		*a = account
 	case "accountPassword":
 		if !a.Active || a.Admin {

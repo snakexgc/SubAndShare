@@ -131,7 +131,7 @@ func (s *server) reconcile(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if !u.Desired.Enable || u.Pending != "" || snapshot.LinksPending {
+		if !u.Desired.Enable || u.Pending != "" || snapshot.syncing(u) {
 			continue
 		}
 		monthly := u.Desired.Monthly && u.Month < monthNow()
@@ -160,7 +160,7 @@ func (s *server) enforce(ctx context.Context, prior subscriber) {
 	if err != nil {
 		return
 	}
-	if c.LinksPending {
+	if c.syncing(prior) {
 		return
 	}
 	idx := slices.IndexFunc(c.Users, func(x subscriber) bool { return sameGrant(prior, x) })
@@ -171,7 +171,7 @@ func (s *server) enforce(ctx context.Context, prior subscriber) {
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	if u.Desired.Monthly && u.Month < monthNow() {
-		if slices.ContainsFunc(c.Users, func(u subscriber) bool { return u.Pending != "" }) {
+		if c.LinksPending || slices.ContainsFunc(c.Users, func(u subscriber) bool { return u.Pending != "" }) {
 			return
 		}
 		u.beginReset()

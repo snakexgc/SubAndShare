@@ -16,7 +16,12 @@ func setupPanels(t *testing.T, handler http.Handler) (*server, *config, []string
 	t.Cleanup(func() { _ = v.db.Close() })
 	mock := httptest.NewServer(handler)
 	t.Cleanup(mock.Close)
-	s, c := newServer(v), new(config)
+	s := newServer(v)
+	cfg, err := s.load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &cfg
 	var ids []string
 	for _, key := range []string{"a", "b", "c"} {
 		form := formMachine{Name: key, URL: mock.URL + "/" + key, Mode: "token", Token: "test-admin"}

@@ -30,10 +30,32 @@ func newRecord() subscription.Record {
 	return subscription.Record{Email: "sas_" + random(12), SubID: random(16)}
 }
 
+func (c config) checkDisplayName(name, userID, inviteID string) error {
+	if !validUsername(name) {
+		return errors.New("请填写 1 至 64 个字符的显示名称，不能包含控制字符")
+	}
+	for _, u := range c.Users {
+		if u.ID != userID && strings.EqualFold(name, u.Name) {
+			return errors.New("显示名称已被使用")
+		}
+	}
+	for _, inv := range c.Invites {
+		if inv.UserID == "" && inv.ID != inviteID && !inv.expired() && strings.EqualFold(name, inv.Name) {
+			return errors.New("显示名称已被使用")
+		}
+	}
+	return nil
+}
+
+func newSubscriber(a portalAccount, name, profileID string, policy userPolicy) subscriber {
+	return subscriber{ID: random(8), Key: random(24), Account: a, Name: name, ProfileID: profileID,
+		Desired: policy, Panels: map[string]panelBinding{}, Month: monthNow(), Pending: "创建"}
+}
+
 func (s *server) user(ctx context.Context, c *config, action string, body []byte) (any, error) {
 	var f struct {
-		ID, Name string
-		Input    userInput
+		ID, Name, ProfileID string
+		Input               userInput
 		accountInput
 	}
 	if json.Unmarshal(body, &f) != nil {
@@ -46,6 +68,9 @@ func (s *server) user(ctx context.Context, c *config, action string, body []byte
 	creating := action == "userSave" && f.ID == ""
 	var u subscriber
 	if creating {
+		if !f.ForAdmin {
+			return nil, errors.New("请通过邀请链接注册普通用户")
+		}
 		a, err := c.newAccount(f.accountInput)
 		if err != nil {
 			return nil, err
@@ -53,14 +78,14 @@ func (s *server) user(ctx context.Context, c *config, action string, body []byte
 		if strings.TrimSpace(f.Name) == "" {
 			f.Name = a.Username
 		}
-		u = subscriber{ID: random(8), Key: random(24), Account: a, Panels: map[string]panelBinding{}}
+		u = newSubscriber(a, strings.TrimSpace(f.Name), defaultProfile, f.Input.userPolicy)
 		idx = len(c.Users)
 	} else if idx >= 0 {
 		u = c.Users[idx]
 	} else {
 		return nil, errors.New("未找到用户")
 	}
-	if u.Pending != "" && action != "userRetry" {
+	if !creating && u.Pending != "" && action != "userRetry" {
 		return nil, errors.New("请先重试待处理任务")
 	}
 	for i, v := range c.Users {
@@ -77,6 +102,7 @@ func (s *server) user(ctx context.Context, c *config, action string, body []byte
 		}
 		u.beginReset()
 	case "userDelete":
+		c.cancelBindingInvite(u.ID)
 		u.Pending = "删除"
 	case "userRetry":
 		if u.Pending == "" {
@@ -84,13 +110,14 @@ func (s *server) user(ctx context.Context, c *config, action string, body []byte
 		}
 	case "userSave":
 		name := strings.TrimSpace(f.Name)
-		if name == "" || len([]rune(name)) > 64 {
-			return nil, errors.New("请填写 1 至 64 个字符的用户名称")
+		if err := c.checkDisplayName(name, u.ID, ""); err != nil {
+			return nil, err
 		}
-		for i, v := range c.Users {
-			if i != idx && strings.EqualFold(name, v.Name) {
-				return nil, errors.New("用户名称已存在")
-			}
+		if f.ProfileID == "" {
+			f.ProfileID = u.ProfileID
+		}
+		if c.profile(f.ProfileID) == nil {
+			return nil, errors.New("请选择有效的链路规则")
 		}
 		if f.Input.Total < 0 || f.Input.ExpiryTime < 0 {
 			return nil, errors.New("流量和到期时间不能为负数")
@@ -102,13 +129,16 @@ func (s *server) user(ctx context.Context, c *config, action string, body []byte
 			}
 			u.Capped = usage.spent(f.Input.Total)
 		}
-		if creating || f.Input.Monthly != u.Desired.Monthly || !u.Desired.Enable {
+		if f.Input.Monthly != u.Desired.Monthly || !u.Desired.Enable {
 			u.Month = monthNow()
 		}
-		u.Name, u.Desired, u.Pending = name, f.Input.userPolicy, "更新"
-		if creating {
-			u.Pending = "创建"
+		if !creating {
+			if u.Name != name || u.Desired != f.Input.userPolicy || u.ProfileID != f.ProfileID {
+				c.cancelBindingInvite(u.ID)
+			}
+			u.Name, u.Desired, u.Pending = name, f.Input.userPolicy, "更新"
 		}
+		u.ProfileID = f.ProfileID
 	default:
 		return nil, errors.New("未知操作")
 	}
@@ -162,10 +192,10 @@ func (s *server) rotateUser(ctx context.Context, c *config, i int, changeLink bo
 }
 
 func (s *server) finishUser(ctx context.Context, c *config, i int) error {
-	// All native templates are compiled from the single shared topology.
-	// Only the user with a durable pending task has credentials changed.
+	// Rebuild shared panel templates from all assignments, but only stage
+	// credentials for the user with the durable pending task.
 	err := s.applyLinks(ctx, c)
-	if err != nil && i < len(c.Users) {
+	if err != nil && i < len(c.Users) && c.Users[i].Pending != "" {
 		return s.taskError(c, &c.Users[i], err)
 	}
 	return err

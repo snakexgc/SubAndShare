@@ -59,11 +59,12 @@ func (m linkMachine) row(id int) (inbound.Summary, bool) {
 }
 
 type linkInventory struct {
-	Version  string        `json:"version"`
-	Edges    []linkEdge    `json:"edges"`
-	Machines []linkMachine `json:"machines"`
-	Pending  bool          `json:"pending"`
-	Error    string        `json:"error,omitempty"`
+	Version        string             `json:"version"`
+	Profiles       []profileInventory `json:"profiles"`
+	Machines       []linkMachine      `json:"machines"`
+	Pending        bool               `json:"pending"`
+	PendingProfile string             `json:"pendingProfile"`
+	Error          string             `json:"error,omitempty"`
 }
 
 func (v linkInventory) machine(id string) linkMachine {
@@ -76,9 +77,12 @@ func (v linkInventory) machine(id string) linkMachine {
 }
 
 func (s *server) linkInventory(ctx context.Context, c config) linkInventory {
-	v := linkInventory{Edges: append([]linkEdge{}, c.Links...), Machines: []linkMachine{}, Pending: c.LinksPending, Error: c.LinksError}
+	v := linkInventory{Machines: []linkMachine{}, Pending: c.LinksPending, PendingProfile: c.PendingProfile, Error: c.LinksError}
+	for i, summary := range c.profileSummaries() {
+		v.Profiles = append(v.Profiles, profileInventory{summary, append([]linkEdge{}, c.Profiles[i].Edges...)})
+	}
 	hash := sha256.New()
-	raw, _ := json.Marshal(c.Links)
+	raw, _ := json.Marshal(v.Profiles)
 	hash.Write(raw)
 	for _, m := range c.Machines {
 		row := linkMachine{ID: m.ID, Targets: []string{}}
@@ -145,44 +149,67 @@ func validateEdges(v linkInventory, edges []linkEdge, old []linkEdge) ([]linkEdg
 
 func (s *server) manageLinks(ctx context.Context, c *config, action string, body []byte) (any, error) {
 	v := s.linkInventory(ctx, *c)
-	switch action {
-	case "linksGet":
-		return v, nil
-	case "linksSave":
-		var req struct {
-			Version string
-			Edges   []linkEdge
-		}
+	var req struct {
+		Version, ProfileID, Name string
+		Edges                    []linkEdge
+	}
+	if action != "linksGet" && action != "linksSync" {
 		if json.Unmarshal(body, &req) != nil || req.Version != v.Version {
 			return nil, errors.New("链路配置已变化，请刷新")
 		}
+	}
+	switch action {
+	case "linksGet":
+		return v, nil
+	case "linksCreate", "linksRename", "linksDelete":
+		return s.editProfile(c, action, req.ProfileID, req.Name)
+	case "linksSave", "linksSync":
 		if !c.LinksPending && slices.ContainsFunc(c.Users, func(u subscriber) bool { return u.Pending != "" }) {
 			return nil, errors.New("请先完成待处理的同步任务")
 		}
-		edges, err := validateEdges(v, req.Edges, c.Links)
-		if err != nil {
-			return nil, err
-		}
-		c.Links = edges
-	case "linksSync":
-		if !c.LinksPending && slices.ContainsFunc(c.Users, func(u subscriber) bool { return u.Pending != "" }) {
-			return nil, errors.New("请先重试待处理的用户任务")
-		}
-		edges, err := validateEdges(v, c.Links, c.Links)
-		if err != nil {
-			return nil, err
-		}
-		c.Links = edges
 	default:
 		return nil, errors.New("未知链路操作")
 	}
-	return true, s.syncAllLinks(ctx, c)
+	if action == "linksSave" {
+		p := c.profile(req.ProfileID)
+		if p == nil {
+			return nil, errors.New("找不到链路规则，请刷新")
+		}
+		if c.PendingProfile != "" && c.PendingProfile != p.ID {
+			return nil, errors.New("请先完成待处理规则的链路同步")
+		}
+		if req.Edges == nil {
+			return nil, errors.New("请提交完整的连线列表")
+		}
+		edges, err := validateEdges(v, req.Edges, p.Edges)
+		if err != nil {
+			return nil, err
+		}
+		p.Edges = edges
+		// A repair within an interrupted global rotation must finish
+		// updating all users, including those in other profiles.
+		if c.LinksPending && c.PendingProfile == "" {
+			return true, s.syncAllLinks(ctx, c)
+		}
+		return true, s.syncLinks(ctx, c, p.ID)
+	}
+	for i, p := range c.Profiles {
+		if c.PendingProfile != "" && c.PendingProfile != p.ID {
+			continue
+		}
+		edges, err := validateEdges(v, p.Edges, p.Edges)
+		if err != nil {
+			return nil, fmt.Errorf("规则「%s」：%w", p.Name, err)
+		}
+		c.Profiles[i].Edges = edges
+	}
+	return true, s.syncLinks(ctx, c, c.PendingProfile)
 }
 
 // Persist user identities before any panel changes. An interrupted operation
 // reuses the same email, UUID and subscription ID on the next synchronization.
 func (s *server) prepareUser(c *config, u *subscriber) error {
-	for _, e := range c.Links {
+	for _, e := range c.edgesFor(*u) {
 		if u.Pending == "删除" {
 			break
 		}
@@ -203,17 +230,14 @@ func newBinding(machineID string, inboundID int, transit, double bool) panelBind
 }
 
 func (s *server) syncAllLinks(ctx context.Context, c *config) error {
-	c.LinksPending = true
-	for _, e := range c.Links {
-		for _, id := range []string{e.MachineID, e.ExitID} {
-			if !slices.Contains(c.LinkMachines, id) {
-				c.LinkMachines = append(c.LinkMachines, id)
-			}
-		}
-	}
+	return s.syncLinks(ctx, c, "")
+}
+
+func (s *server) syncLinks(ctx context.Context, c *config, profileID string) error {
+	c.LinksPending, c.PendingProfile = true, profileID
 	for i := range c.Users {
 		u := &c.Users[i]
-		if u.Pending == "" {
+		if c.syncing(*u) && u.Pending == "" {
 			u.Pending = "链路同步"
 		}
 	}
@@ -228,15 +252,7 @@ func (s *server) syncAllLinks(ctx context.Context, c *config) error {
 		}
 		return fmt.Errorf("链路同步未完成，请重新同步：%w", err)
 	}
-	c.LinksPending, c.LinksError = false, ""
-	c.LinkMachines = nil
-	for _, e := range c.Links {
-		for _, id := range []string{e.MachineID, e.ExitID} {
-			if !slices.Contains(c.LinkMachines, id) {
-				c.LinkMachines = append(c.LinkMachines, id)
-			}
-		}
-	}
+	c.LinksPending, c.PendingProfile, c.LinksError = false, "", ""
 	return s.save(*c)
 }
 
@@ -247,16 +263,25 @@ func (s *server) applyLinks(ctx context.Context, c *config) error {
 		if u.Pending == "" {
 			continue
 		}
+		// Keep the former panels in the durable plan even if a retry
+		// runs after the last obsolete client was removed.
+		for _, b := range u.Panels {
+			if !slices.Contains(c.LinkMachines, b.MachineID) {
+				c.LinkMachines = append(c.LinkMachines, b.MachineID)
+			}
+		}
 		if err := s.prepareUser(c, u); err != nil {
 			return err
 		}
 		if err := s.stageUser(ctx, c, u); err != nil {
-			return s.taskError(c, u, err)
+			u.LastError = err.Error()
+			return err
 		}
 	}
 	if err := s.writeLinkRules(ctx, *c); err != nil {
 		return err
 	}
+	c.LinkMachines = nil
 	for i := 0; i < len(c.Users); {
 		u := &c.Users[i]
 		if u.Pending == "" {
@@ -266,9 +291,10 @@ func (s *server) applyLinks(ctx context.Context, c *config) error {
 		if u.Pending == "删除" {
 			c.Users = slices.Delete(c.Users, i, i+1)
 		} else {
-			for _, e := range c.Links {
+			for _, e := range c.edgesFor(*u) {
 				if err := s.putBinding(ctx, c, u, e.ID, u.Desired.native(u.Panels[e.ID].IDs, u.Capped)); err != nil {
-					return s.taskError(c, u, err)
+					u.LastError = err.Error()
+					return err
 				}
 			}
 			u.Pending, u.LastError = "", ""
@@ -314,7 +340,7 @@ func (s *server) stageUser(ctx context.Context, c *config, u *subscriber) error 
 	}
 	want := map[string]bool{}
 	if u.Pending != "删除" {
-		for _, e := range c.Links {
+		for _, e := range c.edgesFor(*u) {
 			want[e.ID] = true
 			if e.cross() {
 				want[e.hop()] = true
@@ -349,7 +375,7 @@ func (s *server) stageUser(ctx context.Context, c *config, u *subscriber) error 
 		}
 	}
 	// Transit clients and their outbound credentials are ready first.
-	for _, e := range c.Links {
+	for _, e := range c.edgesFor(*u) {
 		if e.cross() {
 			k := e.hop()
 			b := u.Panels[k]
@@ -420,8 +446,17 @@ func (s *server) writeLinkRules(ctx context.Context, c config) error {
 	for _, id := range c.LinkMachines {
 		ids[id] = true
 	}
-	for _, e := range c.Links {
-		ids[e.MachineID], ids[e.ExitID] = true, true
+	for _, u := range c.Users {
+		if u.Pending != "" {
+			for _, b := range u.Panels {
+				ids[b.MachineID] = true
+			}
+		}
+	}
+	if c.LinksPending && c.PendingProfile == "" {
+		for e := range c.allEdges() {
+			ids[e.MachineID], ids[e.ExitID] = true, true
+		}
 	}
 	for _, m := range c.Machines {
 		if !ids[m.ID] {
@@ -445,9 +480,12 @@ func (s *server) writeLinkRules(ctx context.Context, c config) error {
 		}
 		return ""
 	}
-	for _, e := range c.Links {
-		for _, u := range c.Users {
-			if u.Pending == "删除" {
+	for _, u := range c.Users {
+		if u.Pending == "删除" {
+			continue
+		}
+		for _, e := range c.edgesFor(u) {
+			if !ids[e.MachineID] && !ids[e.ExitID] {
 				continue
 			}
 			b, ok := u.Panels[e.ID]

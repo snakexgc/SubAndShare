@@ -159,7 +159,7 @@ func (s *server) portalMe(w http.ResponseWriter, r *http.Request) {
 		adminView("disabled")
 		return
 	}
-	if c.LinksPending || u.Pending != "" || epoch%2 != 0 {
+	if c.syncing(*u) || u.Pending != "" || epoch%2 != 0 {
 		unavailable()
 		return
 	}
@@ -309,12 +309,13 @@ func (s *server) panelShare(ctx context.Context, c config, u subscriber, e linkE
 }
 
 func (s *server) aggregate(ctx context.Context, c config, u subscriber) (portalData, []string, error) {
-	if c.LinksPending || u.Pending != "" {
+	if c.syncing(u) || u.Pending != "" {
 		return portalData{}, nil, subscription.ErrDenied
 	}
-	parts := make([]panelShare, len(c.Links))
+	edges := c.edgesFor(u)
+	parts := make([]panelShare, len(edges))
 	var wg sync.WaitGroup
-	for i, e := range c.Links {
+	for i, e := range edges {
 		wg.Go(func() { parts[i] = s.panelShare(ctx, c, u, e) })
 	}
 	wg.Wait()
@@ -326,7 +327,7 @@ func (s *server) aggregate(ctx context.Context, c config, u subscriber) (portalD
 		if part.err != nil {
 			return portalData{}, nil, part.err
 		}
-		if !u.addUsage(&used, c.Links[i].ID, part.usage) {
+		if !u.addUsage(&used, edges[i].ID, part.usage) {
 			return portalData{}, nil, subscription.ErrDenied
 		}
 		disabled = disabled || part.disabled
