@@ -4,7 +4,6 @@ package main
 
 import (
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -295,15 +294,12 @@ func (a labAccount) verify(t *testing.T, s *server, c config) {
 	}
 	rec := httptest.NewRecorder()
 	s.handler().ServeHTTP(rec, httptest.NewRequest("GET", "/login?"+a.key, nil))
-	decoded, err := base64.StdEncoding.DecodeString(rec.Body.String())
-	if err != nil || rec.Code != 200 {
-		t.Fatalf("%s subscription HTTP %d", a.name, rec.Code)
-	}
+	entries, _ := subscriptionEntries(t, rec)
 	want := fmt.Sprintf("upload=%d; download=%d; total=%d; expire=%d", a.up, a.down, a.total, a.expiry/1000)
 	if rec.Header().Get("Subscription-Userinfo") != want {
 		t.Fatalf("incorrect aggregate usage, quota or expiry for %s", a.name)
 	}
-	checkLabLinks(t, u, strings.Split(string(decoded), "\n"), a.panels)
+	checkLabLinks(t, u, entries, a.panels)
 	info, err := s.portalSnapshot(t.Context(), c, u)
 	if err != nil || info.Status != "active" || info.Monthly != a.monthly || info.Remaining != a.total-a.up-a.down ||
 		info.Up != a.up || info.Down != a.down || info.Link != "/login?"+a.key || len(info.Nodes) != len(a.panels) || info.ExpiryTime != a.expiry {

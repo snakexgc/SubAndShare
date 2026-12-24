@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -235,8 +234,8 @@ func TestProfilesIsolateNativeClientsAndSubscriptions(t *testing.T) {
 		}
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest("GET", "/login?"+c.Users[i].Key, nil))
-		raw, err := base64.StdEncoding.DecodeString(rec.Body.String())
-		if rec.Code != 200 || err != nil || string(raw) != me.Nodes[0].Link {
+		links, _ := subscriptionEntries(t, rec)
+		if len(links) != 1 || links[0] != me.Nodes[0].Link {
 			t.Fatal("public subscription does not match the authorized node")
 		}
 	}

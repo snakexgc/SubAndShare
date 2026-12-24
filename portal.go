@@ -284,11 +284,14 @@ func (s *server) panelShare(ctx context.Context, c config, u subscriber, e linkE
 		return
 	}
 	row := rows[i]
-	name := strings.TrimSpace(row.Remark)
+	name := e.NodeName
 	if name == "" {
-		name = fmt.Sprintf("入站 #%d", row.ID)
+		remark := strings.TrimSpace(row.Remark)
+		if remark == "" {
+			remark = fmt.Sprintf("入站 #%d", row.ID)
+		}
+		name = m.Name + " · " + remark + " → " + exit.Name + " · " + e.OutboundTag
 	}
-	name = m.Name + " · " + name + " → " + exit.Name + " · " + e.OutboundTag
 	node := portalNode{MachineName: m.Name, Relay: e.cross(), Name: name, Protocol: row.Protocol, Network: row.Network, Security: row.Security, Port: row.Port, Enable: eligible(row)}
 	if node.Enable {
 		for _, link := range links {

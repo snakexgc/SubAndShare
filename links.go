@@ -26,6 +26,7 @@ type linkEdge struct {
 	ExitID      string `json:"exitId"`
 	OutboundTag string `json:"outboundTag"`
 	TransitID   int    `json:"transitId,omitempty"`
+	NodeName    string `json:"nodeName,omitempty"`
 }
 
 func (e linkEdge) cross() bool { return e.MachineID != e.ExitID }
@@ -120,6 +121,10 @@ func (s *server) linkInventory(ctx context.Context, c config) linkInventory {
 func validateEdges(v linkInventory, edges []linkEdge, old []linkEdge) ([]linkEdge, error) {
 	var result []linkEdge
 	for _, e := range edges {
+		e.NodeName = strings.TrimSpace(e.NodeName)
+		if e.NodeName != "" && (!validUsername(e.NodeName) || strings.ContainsAny(e.NodeName, "\u2028\u2029")) {
+			return nil, errors.New("节点名称不能超过 64 个字符，不能包含换行或控制字符")
+		}
 		a, b := v.machine(e.MachineID), v.machine(e.ExitID)
 		r, ok := a.row(e.InboundID)
 		if a.Error != "" || b.Error != "" || !ok || !eligible(r) ||
@@ -145,6 +150,24 @@ func validateEdges(v linkInventory, edges []linkEdge, old []linkEdge) ([]linkEdg
 		result = append(result, e)
 	}
 	return result, nil
+}
+
+// validateEdges only reuses a path ID when both endpoints and the transit
+// inbound are unchanged. Reordering or naming those paths is local to the feed.
+func samePaths(before, after []linkEdge) bool {
+	if len(before) != len(after) {
+		return false
+	}
+	ids := make(map[string]bool, len(before))
+	for _, e := range before {
+		ids[e.ID] = true
+	}
+	for _, e := range after {
+		if !ids[e.ID] {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *server) manageLinks(ctx context.Context, c *config, action string, body []byte) (any, error) {
@@ -185,7 +208,11 @@ func (s *server) manageLinks(ctx context.Context, c *config, action string, body
 		if err != nil {
 			return nil, err
 		}
+		previous := p.Edges
 		p.Edges = edges
+		if !c.LinksPending && samePaths(previous, edges) {
+			return true, s.save(*c)
+		}
 		// A repair within an interrupted global rotation must finish
 		// updating all users, including those in other profiles.
 		if c.LinksPending && c.PendingProfile == "" {

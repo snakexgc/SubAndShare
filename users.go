@@ -128,9 +128,11 @@ func (s *server) user(ctx context.Context, c *config, action string, body []byte
 				return nil, err
 			}
 			u.Capped = usage.spent(f.Input.Total)
-		}
-		if f.Input.Monthly != u.Desired.Monthly || !u.Desired.Enable {
-			u.Month = monthNow()
+			// Re-enabling a user or changing cycles preserves the quota
+			// counters, including any usage from previous months.
+			if month := monthNow(); u.Month < month && (!u.Desired.Enable || f.Input.Monthly != u.Desired.Monthly) {
+				u.Month, u.MonthBase = month, usage.Up+usage.Down
+			}
 		}
 		if !creating {
 			if u.Name != name || u.Desired != f.Input.userPolicy || u.ProfileID != f.ProfileID {

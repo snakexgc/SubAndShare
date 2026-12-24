@@ -1,5 +1,5 @@
 #links{container-type:inline-size}
-.lk-bar,.lk-count,.lk-guide,.lk-key,.lk-key span,.lk-item{display:flex;align-items:center;gap:10px}
+.lk-bar,.lk-count,.lk-guide,.lk-key,.lk-key span,.lk-actions{display:flex;align-items:center;gap:10px}
 .lk-bar,.lk-guide,.lk-key{flex-wrap:wrap;padding:16px 22px}
 .lk-bar{justify-content:space-between;gap:12px;border-bottom:1px solid var(--border)}
 .lk-count{gap:7px;flex-wrap:wrap;font-weight:600}
@@ -74,10 +74,20 @@
 .lk-key span+span::before{border-top-style:dashed}
 .lk-list{padding:6px 22px 9px;border-top:1px solid var(--border)}
 .lk-list .hint{padding:3px 0}
-.lk-item{padding:10px 0;border-top:1px solid var(--border);font-size:13px}
-.lk-item>div{margin-right:auto;min-width:0;overflow-wrap:anywhere}
+.lk-list[open]>summary{margin:0}
+.lk-list>p.hint{padding:0 0 12px}
+.lk-item{display:grid;align-items:center;grid-template-columns:auto minmax(0,1fr) auto minmax(0,1fr) auto;gap:12px;padding:14px 0;border-top:1px solid var(--border);font-size:13px}
+.lk-position{min-width:2em;color:var(--muted);font-weight:600;text-align:center}
+.lk-path-info{overflow-wrap:anywhere}
 .lk-item strong{font-weight:550}
 .lk-item .tag{white-space:nowrap}
+.lk-name{gap:0}
+.lk-name input{overflow:hidden;text-overflow:ellipsis}
+.lk-name input[aria-invalid=true]{border-color:var(--danger)}
+.lk-name input[aria-invalid=false]+span{display:none}
+.lk-actions{gap:1px}
+.lk-actions button:disabled{opacity:.32}
+.lk-actions [data-remove]{margin-left:6px}
 @container (max-width:870px){
  .lk-node{padding-inline:9px;gap:6px}
  .lk-inputs .lk-node>.glyph,.lk-out>.glyph,.lk-server>.glyph,.lk-users>.glyph{display:none}
@@ -85,6 +95,9 @@
  .lk-guide{gap:8px}
  .lk-guide span{flex:1 1 240px}
  .lk-bar .actions button{padding-inline:10px;font-size:13px}
+ .lk-item{grid-template-columns:auto minmax(0,1fr) auto auto;gap:8px}
+ .lk-name{grid-column:2 / 4}
+ .lk-actions{grid-column:4;grid-row:1 / 3}
 }
 @container (max-width:640px){
  .lk-bar,.lk-guide,.lk-key,.lk-list,.lk-error{padding-inline:14px}
@@ -107,6 +120,11 @@
  .lk-profiles label{flex-basis:100%;max-width:none}
  .lk-guide,.lk-bar,.lk-key{padding-block:12px}
  .lk-toggle .glyph{width:16px;height:16px}
+ .lk-item{grid-template-columns:auto minmax(0,1fr) auto}
+ .lk-name,.lk-actions{grid-column:1 / -1}
+ .lk-actions{grid-row:auto;justify-content:flex-end;gap:6px}
+ .lk-actions button.icon{width:40px;min-height:40px}
+ .lk-actions [data-remove]{margin:0 auto 0 0;order:-1}
 }
 @container (max-width:390px){
  .lk-bar .actions .glyph{display:none}

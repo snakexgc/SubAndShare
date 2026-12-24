@@ -70,7 +70,7 @@ function profilePicker(root, data, filter) {
     remove.disabled = add.disabled || !!blocked
     remove.title = blocked || '删除规则'
     const hint = data.pendingProfile ? '当前规则同步未完成。请重试同步或修改连线后保存，完成后可切换规则。' :
-      dirty ? '请先保存或撤销连线更改，再切换或管理规则。' :
+      dirty ? '请先保存或撤销节点更改，再切换或管理规则。' :
       `${userCount} 位用户 · ${inviteCount} 份待使用邀请。可在「订阅用户」中为用户或邀请选择规则。`
     if (scope.textContent !== hint) scope.textContent = hint
   }
@@ -126,7 +126,9 @@ function editor(root, data, filter, profile, controls) {
   const sourceOf = e => sources.find(r => matchSource(e,r))
   const targetOf = e => targets.find(t => matchTarget(e,t))
   const hop = id => sources.find(r => r.machineId === id && r.id === machine(id)?.firstInboundId)
-  const original = (profile.edges || []).map(({machineId,inboundId,exitId,outboundTag}) => ({machineId,inboundId,exitId,outboundTag}))
+  const original = (profile.edges || []).map(({machineId,inboundId,exitId,outboundTag,nodeName=''}) =>
+    ({machineId,inboundId,exitId,outboundTag,nodeName}))
+  const detached = new Map()
   let edges = original.slice(), selected = null
   if (!machine(filter)) filter = ''
 
@@ -178,7 +180,10 @@ function editor(root, data, filter, profile, controls) {
     <div class="lk-key"><span>本机出站 · 1 倍</span><span>跨机中转 · 2 倍</span>
       <p>每条连线生成一个节点。跨机时，每位用户在目标服务器的首个入站拥有独立中转账号。</p>
     </div>
-    <details class="lk-list"><summary></summary><div></div></details>`
+    <details class="lk-list" open><summary></summary>
+      <p class="hint">名称留空时自动生成。节点按列表顺序显示，流量提示固定在订阅末尾。<span></span></p>
+      <div class="lk-items"></div>
+    </details>`
   const find = selector => root.querySelector(selector)
   const all = selector => [...root.querySelectorAll(selector)]
   const board = find('.lk-board')
@@ -187,40 +192,58 @@ function editor(root, data, filter, profile, controls) {
   const buttonFor = r => find(`[data-source="${sources.indexOf(r)}"]`)
   const canLink = t => selected && (selected.machineId === t.exitId || machine(t.exitId).firstInboundId>0)
   const visible = e => !filter || e.machineId === filter
+  const positions = () => edges.map((_,i) => i).filter(i => visible(edges[i]))
   const edgesFor = r => edges.filter(e => matchSource(e,r))
-  const changes = () => ({
-    added:edges.filter(e => !original.some(x => key(x) === key(e))).length,
-    removed:original.filter(e => !edges.some(x => key(x) === key(e))).length
-  })
+  const invalidName = name => Array.from(name).length > 64 || /[\p{Cc}\u2028\u2029]/u.test(name)
 
   function showList() {
     let missing = false
-    const items = edges.map((e,i) => {
-      if (!visible(e)) return ''
+    const indices = positions()
+    const items = indices.map((i,index) => {
+      const e = edges[i]
       const r = sourceOf(e), first = hop(e.exitId)
       const invalid = !r || unavailable(r) || !targetOf(e) || (cross(e) && !first)
       missing ||= !!invalid
-      const start = (machine(e.machineId)?.name || '未知服务器')+' / '+(r ? label(r)+' · '+r.port : '入站 #'+e.inboundId)
-      const end = (machine(e.exitId)?.name || '未知服务器')+' / '+(allowedTag(e.outboundTag)?e.outboundTag:'不可用出站')
-      return `<div class="lk-item"><div><strong>${esc(start)} → ${esc(end)}</strong>
+      const entry = machine(e.machineId)?.name || '未知服务器', exit = machine(e.exitId)?.name || '未知服务器'
+      const remark = r?.remark?.trim() || '入站 #'+e.inboundId
+      const tag = allowedTag(e.outboundTag) ? e.outboundTag : '不可用出站'
+      const auto = `${entry} · ${remark} → ${exit} · ${tag}`
+      const route = `${entry} / ${r ? label(r)+' · '+r.port : remark} → ${exit} / ${tag}`
+      const move = (action,title,disabled) => `<button class="icon" data-move="${action}" data-index="${i}"
+        title="${title}" aria-label="${title}节点 ${i+1}" ${disabled?'disabled':''}>${icon(action)}</button>`
+      return `<div class="lk-item">
+        <span class="lk-position">${i+1}</span>
+        <div class="lk-path-info"><strong>${esc(route)}</strong>
         ${invalid?'<div class="hint warning">链路配置不可用，请核对服务器或移除此连线。</div>':
-        cross(e)?`<div class="hint">中转入站 · ${esc(first && label(first))} · 端口 ${first.port}</div>`:''}</div>
+        cross(e)?`<div class="hint">中转入站 · ${esc(label(first))} · 端口 ${first.port}</div>`:''}</div>
         <span class="tag ${cross(e)?'blue':''}">${cross(e)?'2':'1'} 倍</span>
-        <button class="icon" data-remove="${i}" title="移除连线" aria-label="移除连线 ${esc(start+' → '+end)}">${icon('trash')}</button></div>`
+        <label class="lk-name"><input data-name="${i}" aria-label="节点 ${i+1} 名称" autocomplete="off" spellcheck="false"
+          value="${esc(e.nodeName)}" placeholder="${esc(auto)}" title="默认名称 · ${esc(auto)}" aria-invalid="${invalidName(e.nodeName)}">
+          <span class="hint warning">最多 64 个字符，不能包含换行或控制字符。</span></label>
+        <div class="lk-actions">
+          ${move('first','置顶',index===0)}${move('up','上移',index===0)}${move('down','下移',index===indices.length-1)}
+          <button class="icon" data-remove="${i}" title="移除连线" aria-label="移除连线 ${esc(route)}">${icon('trash')}</button>
+        </div></div>`
     }).join('')
-    find('.lk-list summary').textContent = '链路明细（'+edges.filter(visible).length+'）'
-    find('.lk-list div').innerHTML = items || '<div class="hint">暂无连线。选择入站和出站来创建节点。</div>'
+    find('.lk-list summary').textContent = '链路明细（'+indices.length+'） · 节点名称与排序'
+    find('.lk-list p span').textContent = filter ? '筛选时仅调整可见节点，序号为完整列表中的位置。' : ''
+    find('.lk-items').innerHTML = items || '<div class="hint">暂无连线。选择入站和出站来创建节点。</div>'
     if (missing) find('.lk-list').open = true
   }
 
-  function update() {
-    const dirty = edges.length !== original.length || edges.some((e,i) => key(e) !== key(original[i]))
+  function updateControls() {
+    const dirty = edges.length !== original.length ||
+      edges.some((e,i) => key(e) !== key(original[i]) || e.nodeName !== original[i].nodeName)
     controls(dirty)
     find('.lk-count').innerHTML = `<strong>${edges.length}</strong> 个节点 <span>含 ${edges.filter(cross).length} 条跨机中转</span>
       ${dirty?'<span class="tag amber">未保存</span>':''}`
     find('[data-op=sync]').disabled = dirty
     find('[data-op=save]').disabled = !dirty
     find('[data-op=undo]').disabled = !dirty
+  }
+
+  function update() {
+    updateControls()
     find('[data-op=cancel]').hidden = !selected
     find('.lk-guide span').textContent = selected?
       `已选「${label(selected)}」 · 点击出站连接或断开，可多选。`:'点击入站，再选择出站。也可从入站拖到出站。'
@@ -279,19 +302,56 @@ function editor(root, data, filter, profile, controls) {
     find('.lk-wires').innerHTML = paths.join('')
   }
 
+  function disconnect(i) {
+    const [edge] = edges.splice(i,1)
+    detached.set(key(edge),edge)
+  }
+
   function connect(t, drag=false) {
     if (!selected) return
     const e = {machineId:selected.machineId,inboundId:selected.id,...t}
     const exists = edges.findIndex(x => key(x) === key(e))
     if (exists >= 0) {
-      if (!drag) edges.splice(exists,1)
-    } else if (canLink(t)) edges.push(e)
+      if (!drag) disconnect(exists)
+    } else if (canLink(t)) {
+      edges.push(detached.get(key(e)) || {...e,nodeName:''})
+    }
     update()
   }
 
+  function moveNode(i, action) {
+    // Keep filtered-out paths in their original slots.
+    const indices = positions(), from = indices.indexOf(i)
+    const to = action === 'first' ? 0 : from + (action === 'up' ? -1 : 1)
+    const ordered = indices.map(j => edges[j])
+    ordered.splice(to, 0, ...ordered.splice(from, 1))
+    indices.forEach((j,k) => { edges[j] = ordered[k] })
+    update()
+    const row = find(`[data-name="${indices[to]}"]`).closest('.lk-item')
+    const button = row.querySelector(`[data-move="${action}"]:enabled`) || row.querySelector('[data-move]:enabled')
+    button.focus()
+  }
+
   function apply(sync) {
-    const {added,removed} = changes()
-    const change = added+removed ? `新增 ${added} 条连线，移除 ${removed} 条连线` : '调整了节点顺序'
+    const invalid = edges.findIndex(e => invalidName(e.nodeName))
+    if (!sync && invalid !== -1) {
+      if (!visible(edges[invalid])) {
+        filter = find('select').value = ''
+        update()
+      }
+      find('.lk-list').open = true
+      find(`[data-name="${invalid}"]`).focus()
+      return
+    }
+    const before = new Map(original.map(e => [key(e),e.nodeName]))
+    const after = new Set(edges.map(key))
+    const kept = edges.filter(e => before.has(key(e)))
+    const added = edges.length-kept.length, removed = original.length-kept.length
+    const renamed = kept.filter(e => e.nodeName !== before.get(key(e))).length
+    const prior = original.filter(e => after.has(key(e)))
+    const reordered = kept.some((e,i) => key(e) !== key(prior[i]))
+    const change = [added && `新增 ${added} 条连线`,removed && `移除 ${removed} 条连线`,
+      renamed && `修改 ${renamed} 个节点名称`,reordered && '调整节点顺序'].filter(Boolean).join('，')
     const syncMessage = data.pendingProfile ? `继续同步「${esc(profile.name)}」已保存的入口、中转账号和路由规则。` :
       '按各套规则已保存的连线，重新核对所有用户的入口、中转账号和路由规则。'
     const message = sync ? syncMessage :
@@ -308,7 +368,7 @@ function editor(root, data, filter, profile, controls) {
         }
         throw err
       }
-      return '已同步链路规则'
+      return sync ? '已同步链路规则' : '已保存链路规则，请在客户端刷新订阅'
     })
   }
   find('select').onchange = e => {
@@ -316,16 +376,27 @@ function editor(root, data, filter, profile, controls) {
     selected = null
     update()
   }
+  root.oninput = e => {
+    const field = e.target, i = field.dataset.name
+    if (i == null) return
+    const nodeName = field.value.trim()
+    edges[i] = {...edges[i],nodeName}
+    field.setAttribute('aria-invalid', invalidName(nodeName))
+    updateControls()
+  }
   root.onclick = e => {
     const b = e.target.closest('button,[data-wire]')
     if (!b || b.disabled) return
     const d = b.dataset
     if (d.op === 'save' || d.op === 'sync') return apply(d.op === 'sync')
-    if (d.op === 'undo') edges = original.slice()
-    else if (d.op === 'cancel') selected = null
+    if (d.op === 'undo') {
+      edges = original.slice()
+      detached.clear()
+    } else if (d.op === 'cancel') selected = null
     else if (d.source != null) selected = selected === sources[d.source] ? null : sources[d.source]
     else if (d.target != null) return connect(targets[d.target])
-    else if (d.remove != null || d.wire != null) edges.splice(Number(d.remove ?? d.wire),1)
+    else if (d.move) return moveNode(Number(d.index),d.move)
+    else if (d.remove != null || d.wire != null) disconnect(Number(d.remove ?? d.wire))
     update()
   }
   root.onkeydown = e => {

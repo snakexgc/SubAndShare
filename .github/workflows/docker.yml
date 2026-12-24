@@ -17,9 +17,10 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
+          fetch-depth: 0
           persist-credentials: false
 
-      - name: Resolve image tag
+      - name: Resolve image tags
         id: image
         shell: bash
         run: |
@@ -28,7 +29,14 @@ jobs:
             echo '::error::Git tag must be a valid Docker tag (1-128 ASCII letters, digits, underscores, dots or hyphens, starting with a letter, digit or underscore).'
             exit 1
           fi
-          printf 'tag=ghcr.io/%s:%s\n' "${GITHUB_REPOSITORY,,}" "$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          tags="$image:$GITHUB_REF_NAME"
+          # Keep prereleases and rebuilds of older versions from moving latest.
+          stable=$(git tag --sort=version:refname | awk '/^v[0-9]+\.[0-9]+\.[0-9]+$/ {last=$0} END {print last}')
+          if [[ "$GITHUB_REF_NAME" == "$stable" ]]; then
+            tags="$tags,$image:latest"
+          fi
+          printf 'tags=%s\n' "$tags" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -46,7 +54,7 @@ jobs:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: ${{ steps.image.outputs.tag }}
+          tags: ${{ steps.image.outputs.tags }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.version=${{ github.ref_name }}

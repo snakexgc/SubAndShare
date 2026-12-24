@@ -189,17 +189,15 @@ func (s *server) share(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 		defer cancel()
 		view, links, err := s.aggregate(ctx, c, u)
-		if err == nil && (view.Status != "active" || len(links) == 0) {
-			break
-		}
-		body := base64.StdEncoding.EncodeToString([]byte(strings.Join(links, "\n")))
-		info := fmt.Sprintf("upload=%d; download=%d; total=%d; expire=%d", view.Up, view.Down, view.Total, view.ExpiryTime/1000)
 		if errors.Is(err, subscription.ErrDenied) || errors.Is(err, panel.ErrNotFound) {
 			break
 		}
-		if err != nil || body == "" {
+		if err != nil {
 			http.Error(w, "unavailable", 503)
 			return
+		}
+		if view.Status != "active" || len(links) == 0 {
+			break
 		}
 		// A concurrent disable or link rotation invalidates in-flight reads.
 		fresh, err := s.load()
@@ -209,6 +207,9 @@ func (s *server) share(w http.ResponseWriter, r *http.Request) {
 		}
 		for _, f := range fresh.Users {
 			if sameGrant(u, f) && (f.Desired.ExpiryTime == 0 || time.Now().UnixMilli() < f.Desired.ExpiryTime) {
+				links = append(links, usageNode(f, view))
+				body := base64.StdEncoding.EncodeToString([]byte(strings.Join(links, "\n")))
+				info := fmt.Sprintf("upload=%d; download=%d; total=%d; expire=%d", view.Up, view.Down, view.Total, view.ExpiryTime/1000)
 				w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 				w.Header().Set("Subscription-Userinfo", info)
 				w.Header().Set("Profile-Update-Interval", "6")
@@ -224,7 +225,7 @@ func (s *server) share(w http.ResponseWriter, r *http.Request) {
 
 func sameGrant(u, f subscriber) bool {
 	return u.ID == f.ID && u.Key == f.Key && u.ProfileID == f.ProfileID && f.Pending == "" && f.Desired.Enable &&
-		u.Month == f.Month && u.Capped == f.Capped && u.Carried == f.Carried && u.Desired == f.Desired &&
+		u.Month == f.Month && u.MonthBase == f.MonthBase && u.Capped == f.Capped && u.Carried == f.Carried && u.Desired == f.Desired &&
 		reflect.DeepEqual(u.Panels, f.Panels)
 }
 

@@ -56,6 +56,7 @@ type subscriber struct {
 	Panels        map[string]panelBinding // one entry per link, plus a private binding for each transit hop
 	Carried       counter
 	Month         string
+	MonthBase     int64 `json:",omitempty"` // charged bytes before this month when the quota carries over
 	Capped        bool
 	ResetQueue    []string
 	LastError     string

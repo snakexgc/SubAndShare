@@ -9,7 +9,6 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -180,15 +179,15 @@ func TestRelayForward(t *testing.T) {
 	getLink := func(u subscriber) string {
 		rec := httptest.NewRecorder()
 		s.handler().ServeHTTP(rec, httptest.NewRequest("GET", "/login?"+u.Key, nil))
-		raw, err := base64.StdEncoding.DecodeString(rec.Body.String())
-		if err != nil || rec.Code != 200 || bytes.ContainsAny(raw, "\r\n") {
+		entries, _ := subscriptionEntries(t, rec)
+		if len(entries) != 1 {
 			t.Fatalf("expected one published entry URL, status %d", rec.Code)
 		}
-		parsed, err := url.Parse(string(raw))
+		parsed, err := url.Parse(entries[0])
 		if err != nil || parsed.User == nil || parsed.User.Username() != u.Panels[e.ID].UUID || parsed.Query().Get("flow") != "xtls-rprx-vision" || parsed.Hostname() != "forward-a.test" {
 			t.Fatal("wrong entry identity")
 		}
-		return string(raw)
+		return entries[0]
 	}
 	link := getLink(u)
 	_ = getLink(other)

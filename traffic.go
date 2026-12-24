@@ -102,7 +102,7 @@ func (s *server) resetPanels(ctx context.Context, c *config, u *subscriber) erro
 	if len(failures) > 0 {
 		return errors.Join(failures...)
 	}
-	u.Capped, u.Carried, u.Month = false, counter{}, monthNow()
+	u.Capped, u.Carried, u.Month, u.MonthBase = false, counter{}, monthNow(), 0
 	return s.save(*c)
 }
 
@@ -134,8 +134,7 @@ func (s *server) reconcile(ctx context.Context) {
 		if !u.Desired.Enable || u.Pending != "" || snapshot.syncing(u) {
 			continue
 		}
-		monthly := u.Desired.Monthly && u.Month < monthNow()
-		if !monthly && !u.Capped {
+		if u.Month >= monthNow() && !u.Capped {
 			if u.Desired.Total == 0 {
 				continue
 			}
@@ -170,7 +169,8 @@ func (s *server) enforce(ctx context.Context, prior subscriber) {
 	u := &c.Users[idx]
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
-	if u.Desired.Monthly && u.Month < monthNow() {
+	month := monthNow()
+	if u.Desired.Monthly && u.Month < month {
 		if c.LinksPending || slices.ContainsFunc(c.Users, func(u subscriber) bool { return u.Pending != "" }) {
 			return
 		}
@@ -180,15 +180,20 @@ func (s *server) enforce(ctx context.Context, prior subscriber) {
 		}
 		return
 	}
+	if !u.Capped || u.Month < month {
+		usage, err := s.currentUsage(ctx, c, *u)
+		// A partial read can prove exhaustion, but cannot establish the
+		// month boundary for a cumulative quota. Retry it on the next poll.
+		if u.Month < month && err == nil {
+			u.Month, u.MonthBase = month, usage.Up+usage.Down
+		}
+		u.Capped = u.Capped || usage.spent(u.Desired.Total)
+		if (u.Capped != prior.Capped || u.Month != prior.Month) && s.save(c) != nil {
+			return
+		}
+	}
 	if !u.Capped {
-		usage, _ := s.currentUsage(ctx, c, *u)
-		if !usage.spent(u.Desired.Total) {
-			return
-		}
-		u.Capped = true
-		if s.save(c) != nil {
-			return
-		}
+		return
 	}
 	// A failed stop on one panel must not prevent stopping the others.
 	var failures []error
