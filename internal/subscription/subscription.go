@@ -186,6 +186,39 @@ func Update(ctx context.Context, a API, r Record, x Input) error {
 	return save(ctx, a, r, x, false, "")
 }
 
+// UpdateLimit changes only the quota on a verified, existing grant. Never
+// detach, re-create, or re-enable a client while changing its billing rate.
+func UpdateLimit(ctx context.Context, a API, r Record, before View, total int64) error {
+	if total < 0 || !safeID.MatchString(r.Email) || before.UUID == "" || len(before.InboundIDs) != 1 {
+		return ErrDenied
+	}
+	if before.Total == total {
+		return nil
+	}
+	patch := map[string]any{"totalGB": total}
+	if !before.Enable && before.Exhausted() {
+		// An exhausted traffic row may be off while its client is still on.
+		patch["enable"] = false
+	}
+	var reply struct{ NodePending bool }
+	if err := a.Do(ctx, "POST", "/clients/update?email="+url.QueryEscape(r.Email), patch, &reply); err != nil {
+		return fmt.Errorf("%w (%w)", ErrPartial, err)
+	}
+	v, err := Get(ctx, a, r)
+	if err != nil {
+		return fmt.Errorf("%w (%w)", ErrPartial, err)
+	}
+	want := before.Input
+	want.Total = total
+	if v.UUID != before.UUID || v.Flow != before.Flow || !v.matchesGrant(want) {
+		return ErrPartial
+	}
+	if reply.NodePending {
+		return ErrPending
+	}
+	return nil
+}
+
 // Ensure uses the identity persisted before the first write, including on a
 // retry after a lost reply. The API writes "id" but reports it as "uuid".
 func Ensure(ctx context.Context, a API, r Record, x Input, uuid string) error {

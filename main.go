@@ -34,16 +34,17 @@ type server struct {
 	*vault
 	// All configuration/remote mutations are serialized. Reads take immutable
 	// snapshots from bbolt and recheck the user's grant and paths before publishing.
-	write      sync.Mutex
-	auth       authStore
-	pool       sync.Mutex
-	clients    map[panel.Config]*panel.Client
-	observed   map[subscription.Record]counter // last verified raw usage, guarded by pool
-	shareSlots chan struct{}
+	write         sync.Mutex
+	auth          authStore
+	pool          sync.Mutex
+	clients       map[panel.Config]*panel.Client
+	observed      map[subscription.Record]counter // last verified raw usage, guarded by pool
+	shareSlots    chan struct{}
+	syncRequested chan struct{}
 }
 
 func newServer(v *vault) *server {
-	return &server{vault: v, auth: newAuthStore(), clients: map[panel.Config]*panel.Client{}, shareSlots: make(chan struct{}, 16)}
+	return &server{vault: v, auth: newAuthStore(), clients: map[panel.Config]*panel.Client{}, shareSlots: make(chan struct{}, 16), syncRequested: make(chan struct{}, 1)}
 }
 
 func (s *server) client(m machine) (*panel.Client, error) {
@@ -117,7 +118,7 @@ func (s *server) api(w http.ResponseWriter, r *http.Request) {
 	// These calls use a private config snapshot and never write it back.
 	switch action {
 	case "outboundList", "outboundGet", "outboundExport", "outboundTest", "outboundSourceList", "outboundSourcePreview",
-		"linksGet", "syncStatus", "inboundRotateCheck":
+		"state", "linksGet", "syncStatus", "inboundRotateCheck":
 	default:
 		s.write.Lock()
 		defer s.write.Unlock()
@@ -231,7 +232,7 @@ func samePanels(a, b config, u subscriber) bool {
 		return false
 	}
 	for _, e := range a.edgesFor(u) {
-		if !reflect.DeepEqual(a.pathRotation(u, e), b.pathRotation(u, e)) {
+		if !reflect.DeepEqual(a.pathRotation(u, e), b.pathRotation(u, e)) || a.RateChanges[ruleTag(e, u)] != b.RateChanges[ruleTag(e, u)] {
 			return false
 		}
 	}

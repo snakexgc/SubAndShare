@@ -69,8 +69,8 @@ func (c config) allEdges() iter.Seq[linkEdge] {
 }
 
 func (c config) syncing(u subscriber) bool {
-	if c.Rotation != nil {
-		// During a global rotation availability is tracked per path.
+	if c.Rotation != nil || len(c.RateChanges) > 0 {
+		// Rotation and rate changes track availability per path.
 		return false
 	}
 	if len(c.DetachKeys) > 0 {
@@ -109,7 +109,8 @@ func (c config) profileSummaries() []profileSummary {
 
 type profileInventory struct {
 	profileSummary
-	Edges []linkEdge `json:"edges"`
+	Edges    []linkEdge `json:"edges"`
+	defaults map[linkRoute]linkDefault
 }
 
 func (s *server) editProfile(c *config, action, id, name string) (any, error) {
@@ -130,6 +131,7 @@ func (s *server) editProfile(c *config, action, id, name string) (any, error) {
 			return nil, errors.New("请先为相关用户切换规则，并撤销使用此规则的邀请")
 		}
 		c.Profiles = slices.DeleteFunc(c.Profiles, func(p linkProfile) bool { return p.ID == id })
+		c.storeLinkDefaults(c.linkDefaults())
 		return true, s.save(*c)
 	}
 	name = strings.TrimSpace(name)

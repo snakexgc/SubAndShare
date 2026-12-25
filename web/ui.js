@@ -104,6 +104,13 @@ export async function refresh(background=false){
   if(id===stamp)watchSync(id)
  }
 }
+// A rate change is saved before the panel updates. Show its status now
+// and refresh user traffic only after the background sync is complete.
+export function showLinkSync(){
+ Object.assign(state,{linksPending:true,syncPending:true,syncError:''})
+ if(location.hash==='#links')render()
+ watchSync(++stamp)
+}
 // Reflect an accepted rotation without waiting for another full panel scan.
 export function showRotation(batch,pending){
  if(state.rotationBatch===batch && state.rotationPending?.join()===pending.join())return

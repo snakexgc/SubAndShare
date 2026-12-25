@@ -73,10 +73,13 @@ type config struct {
 	Machines        []machine
 	Users           []subscriber
 	Profiles        []linkProfile
+	LinkDefaults    []linkDefault `json:",omitempty"`
 	Invites         []invitation
 	LinkMachines    []string            // panels awaiting a routing update, including retired paths
 	PendingApply    []string            `json:",omitempty"`
 	PendingInbound  *inboundChange      `json:",omitempty"`
+	RateChanges     map[string]bool     `json:",omitempty"` // pending per-user limits, keyed by ruleTag
+	LinkStages      map[string]bool     `json:",omitempty"` // paths and users prepared for a full link sync
 	DetachKeys      map[string][]string `json:",omitempty"` // user ID to confirmed managed grants, never remote inbound IDs
 	Rotation        *rotationPlan       `json:",omitempty"`
 	LastRotation    *rotationReport     `json:",omitempty"`

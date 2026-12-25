@@ -26,6 +26,9 @@ func (c config) hasPending() bool {
 // A failure here belongs to that task, not to the new, still unsaved form.
 func (s *server) beforeEdit(ctx context.Context, c *config) error {
 	if c.pendingWork() {
+		if len(c.RateChanges) > 0 {
+			return errors.New("正在后台同步节点倍率，请稍后再修改")
+		}
 		if c.Rotation != nil {
 			return errors.New("快速轮换尚未完成，后台会自动补齐")
 		}

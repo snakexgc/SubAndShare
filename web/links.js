@@ -1,8 +1,11 @@
-import {api, state, esc, icon, on, modal, confirmAction} from './ui.js'
+import {api, state, esc, icon, on, modal, confirmAction, refresh, showLinkSync, toast} from './ui.js'
+import {mountGlobalLinks} from './global-links.js'
 
 let entryFilter = ''
 let activeProfileId = 'default'
+let globalMode = false
 on('openLinks', b => {
+  globalMode = false
   entryFilter = b.dataset.id
   location.hash = 'links'
 })
@@ -19,6 +22,9 @@ function rate(e) {
   return /^(?:\d+(?:\.\d{0,2})?|\.\d{1,2})$/.test(value) && Number(value) <= 100 ? Number(value) : null
 }
 const key = e => JSON.stringify([e.machineId,e.inboundId,e.exitId,e.outboundTag])
+const sameDetails = (a,b) => a.length === b.length && a.every((e,i) =>
+  key(e) === key(b[i]) && (e.nodeName || '') === (b[i].nodeName || '') && rate(e) === rate(b[i]) &&
+  !!e.nameOverride === !!b[i].nameOverride && !!e.rateOverride === !!b[i].rateOverride)
 const matchSource = (e,r) => e.machineId === r.machineId && e.inboundId === r.id
 const matchTarget = (e,t) => e.exitId === t.exitId && e.outboundTag === t.outboundTag
 const label = r => r.remark || r.tag || '入站 #' + r.id
@@ -120,15 +126,46 @@ export async function mountLinks() {
   if (!root) return
   const filter = entryFilter
   entryFilter = ''
-  try {
-    const data = await api('linksGet')
-    if (root.isConnected) profilePicker(root,data,filter)
-  } catch (err) {
-    root.innerHTML = `<div class="empty" role="alert">${esc(err.message)} <button data-action="refresh">重新读取</button></div>`
+  root.innerHTML = `<div class="lk-modes" role="group" aria-label="链路管理方式">
+    <button data-mode="profiles">${icon('route')}按规则配置</button>
+    <button data-mode="global">${icon('nodes')}统一管理</button>
+    <span class="hint" role="status"></span></div><div class="lk-view"></div>`
+  const modes = root.querySelector('.lk-modes')
+  const view = root.querySelector('.lk-view')
+  function controls(dirty) {
+    for (const button of modes.querySelectorAll('button')) {
+      const active = (button.dataset.mode === 'global') === globalMode
+      button.setAttribute('aria-pressed',active)
+      button.disabled = !active && dirty
+    }
+    modes.querySelector('span').textContent = dirty ? '请先保存或撤销更改，再切换视图。' : ''
   }
+  async function load() {
+    controls(false)
+    view.innerHTML = '<div class="empty" role="status">正在读取链路规则…</div>'
+    const content = view.firstElementChild
+    try {
+      const data = await api('linksGet',globalMode ? {detailsOnly:true} : {})
+      if (!content.isConnected) return
+      content.removeAttribute('role')
+      content.className = ''
+      if (globalMode) mountGlobalLinks(content,data,controls)
+      else profilePicker(content,data,filter,controls)
+    } catch (err) {
+      const message = err.status ? err.message : '暂时无法读取链路规则，请检查连接。'
+      content.innerHTML = `<span role="alert">${esc(message)}</span> <button data-action="refresh">重新读取</button>`
+    }
+  }
+  modes.onclick = event => {
+    const button = event.target.closest('button')
+    if (!button || button.disabled || button.getAttribute('aria-pressed') === 'true') return
+    globalMode = button.dataset.mode === 'global'
+    load()
+  }
+  await load()
 }
 
-function profilePicker(root, data, filter) {
+function profilePicker(root, data, filter, onDirty) {
   const {version,profiles} = data
   root.innerHTML = `<div class="lk-bar lk-profiles">
     <label>当前规则<select name="profileId" aria-describedby="lk-scope">
@@ -150,6 +187,7 @@ function profilePicker(root, data, filter) {
   let profile
 
   function controls(dirty) {
+    onDirty(dirty)
     const {userCount,inviteCount,id} = profile
     const blocked = id === 'default' ? '默认规则不能删除' :
       userCount || inviteCount ? '仍有用户或待使用邀请关联该规则，无法删除' : ''
@@ -157,7 +195,8 @@ function profilePicker(root, data, filter) {
     add.disabled = rename.disabled = dirty || data.pending
     remove.disabled = add.disabled || !!blocked
     remove.title = blocked || '删除规则'
-    const hint = data.pendingProfile ? '后台正在同步当前规则。完成后可切换规则，也可修改连线后保存。' :
+    const hint = data.ratePending ? '正在同步流量倍率。新倍率在同步完成后生效，以同步时读取的实际用量为界。请等同步完成后再保存其他修改。' :
+      data.pendingProfile ? '后台正在同步当前规则。完成后可切换规则。' :
       dirty ? '请先保存或撤销节点更改，再切换或管理规则。' :
       `${userCount} 位用户 · ${inviteCount} 份待使用邀请。可在「订阅用户」中为用户或邀请选择规则。`
     if (scope.textContent !== hint) scope.textContent = hint
@@ -214,8 +253,11 @@ function editor(root, data, filter, profile, controls) {
   const sourceOf = e => sources.find(r => matchSource(e,r))
   const targetOf = e => targets.find(t => matchTarget(e,t))
   const hop = id => sources.find(r => r.machineId === id && r.id === machine(id)?.firstInboundId)
-  const original = (profile.edges || []).map(({machineId,inboundId,exitId,outboundTag,nodeName='',multiplier}) =>
-    ({machineId,inboundId,exitId,outboundTag,nodeName,multiplier}))
+  const defaults = new Map((data.globalLinks || []).map(e => [key(e),e]))
+  const shared = e => defaults.get(key(e)) || {nodeName:'',multiplier:defaultRate(e)}
+  const original = (profile.edges || []).map(({machineId,inboundId,exitId,outboundTag,nodeName='',multiplier,nameOverride,rateOverride}) =>
+    ({machineId,inboundId,exitId,outboundTag,nodeName,multiplier,nameOverride,rateOverride}))
+  const saved = new Map(original.map(e => [key(e),e]))
   const detached = new Map()
   let edges = original.slice(), selected = null
   if (!machine(filter)) filter = ''
@@ -245,7 +287,9 @@ function editor(root, data, filter, profile, controls) {
     </div>`
   }
   const warnings = machines.flatMap(m => m.error ? [m.name+' · '+m.error] : [])
-  if (data.pending && !state.syncPending) warnings.unshift(data.error || '后台正在同步链路规则。')
+  if (data.pending && (!state.syncPending || data.error && data.error !== state.syncError)) {
+    warnings.unshift(data.error || '后台正在同步链路规则。')
+  }
   root.innerHTML = `<div class="lk-bar">
     <div class="lk-count" role="status"></div>
     <div class="actions">
@@ -269,7 +313,7 @@ function editor(root, data, filter, profile, controls) {
       <p>每条连线生成一个节点。跨机时，每位用户在目标服务器的首个入站拥有独立中转账号。</p>
     </div>
     <details class="lk-list" open><summary></summary>
-      <p class="hint">拖动序号或用箭头排序。名称留空时自动生成，流量提示固定在订阅顶部。<span></span><br>
+      <p class="hint">拖动序号或用箭头排序。这里的修改只影响当前规则。点「恢复跟随」可重新使用统一设置。<span></span><br>
         流量倍率可设为 0 到 100，最多两位小数。0 表示免费，修改只影响后续用量。</p>
       <div class="lk-items"></div>
     </details>`
@@ -285,6 +329,15 @@ function editor(root, data, filter, profile, controls) {
   const positions = () => edges.map((_,i) => i).filter(i => visible(edges[i]))
   const edgesFor = r => edges.filter(e => matchSource(e,r))
   const invalidName = name => Array.from(name).length > 64 || /[\p{Cc}\u2028\u2029]/u.test(name)
+  function fieldMode(e,i,isName) {
+    const custom = isName ? e.nameOverride : e.rateOverride
+    const label = isName ? '名称' : '倍率'
+    const value = isName ? shared(e).nodeName || '自动命名' : rate(shared(e))+' 倍'
+    const title = esc('统一'+label+' · '+value)
+    return custom ? `<button class="link lk-follow" data-follow="${isName?'name':'rate'}" data-index="${i}"
+        aria-label="节点 ${i+1} ${label}恢复跟随 · ${esc(value)}" title="${title}">恢复跟随</button>` :
+      `<span class="lk-follow" title="${title}">跟随统一</span>`
+  }
 
   function showList() {
     let missing = false
@@ -307,14 +360,14 @@ function editor(root, data, filter, profile, controls) {
         <div class="lk-path-info"><strong>${esc(route)}</strong>
         ${invalid?'<div class="hint warning">链路配置不可用，请核对服务器或移除此连线。</div>':
         cross(e)?`<div class="hint">中转入站 · ${esc(label(first))} · 端口 ${first.port}</div>`:''}</div>
-        <label class="lk-name"><input data-name="${i}" aria-label="节点 ${i+1} 名称" autocomplete="off" spellcheck="false"
+        <div class="lk-name"><label><input data-name="${i}" aria-label="节点 ${i+1} 名称" autocomplete="off" spellcheck="false"
           value="${esc(e.nodeName)}" placeholder="${esc(auto)}" title="默认名称 · ${esc(auto)}" aria-invalid="${invalidName(e.nodeName)}">
-          <span class="hint warning">最多 64 个字符，不能包含换行或控制字符。</span></label>
-        <label class="lk-rate"><input data-multiplier="${i}" aria-label="节点 ${i+1} 流量倍率" inputmode="decimal" autocomplete="off"
-          value="${esc(e.multiplier ?? defaultRate(e))}" title="流量倍率 · 默认 ${defaultRate(e)} 倍"
+          <span class="hint warning">最多 64 个字符，不能包含换行或控制字符。</span></label>${fieldMode(e,i,true)}</div>
+        <div class="lk-rate"><label><input data-multiplier="${i}" aria-label="节点 ${i+1} 流量倍率" inputmode="decimal" autocomplete="off"
+          value="${esc(e.multiplier ?? defaultRate(e))}" title="统一倍率 · ${rate(shared(e))} 倍"
           aria-invalid="${rate(e)===null}" aria-errormessage="lk-rate-error-${i}">
           <span class="lk-unit">${rate(e)===0?'免费':'倍'}</span>
-          <span id="lk-rate-error-${i}" class="hint warning">请输入 0 到 100，最多两位小数。</span></label>
+          <span id="lk-rate-error-${i}" class="hint warning">请输入 0 到 100，最多两位小数。</span></label>${fieldMode(e,i,false)}</div>
         <div class="lk-actions">
           ${move('first','置顶',index===0)}${move('up','上移',index===0)}${move('down','下移',index===indices.length-1)}
           <button class="icon" data-remove="${i}" title="移除连线" aria-label="移除连线 ${esc(route)}">${icon('trash')}</button>
@@ -327,8 +380,7 @@ function editor(root, data, filter, profile, controls) {
   }
 
   function updateControls() {
-    const dirty = edges.length !== original.length ||
-      edges.some((e,i) => key(e) !== key(original[i]) || e.nodeName !== original[i].nodeName || rate(e) !== rate(original[i]))
+    const dirty = !sameDetails(edges,original)
     controls(dirty)
     find('.lk-count').innerHTML = `<strong>${edges.length}</strong> 个节点 <span>含 ${edges.filter(cross).length} 条跨机中转</span>
       ${dirty?'<span class="tag amber">未保存</span>':''}`
@@ -409,7 +461,8 @@ function editor(root, data, filter, profile, controls) {
     if (exists >= 0) {
       if (!drag) disconnect(exists)
     } else if (canLink(t)) {
-      edges.push(detached.get(key(e)) || {...e,nodeName:''})
+      const base = defaults.get(key(e))
+      edges.push(detached.get(key(e)) || {...e,nodeName:base?.nodeName || '',multiplier:base?.multiplier})
     }
     update()
   }
@@ -444,27 +497,56 @@ function editor(root, data, filter, profile, controls) {
       find('.lk-item input[aria-invalid=true]').focus()
       return
     }
-    const before = new Map(original.map(e => [key(e),e]))
+    const before = saved
     const after = new Set(edges.map(key))
     const kept = edges.filter(e => before.has(key(e)))
     const added = edges.length-kept.length, removed = original.length-kept.length
     const renamed = kept.filter(e => e.nodeName !== before.get(key(e)).nodeName).length
     const adjusted = kept.filter(e => rate(e) !== rate(before.get(key(e)))).length
+    const following = kept.filter(e => (e.followName && before.get(key(e)).nameOverride) || (e.followRate && before.get(key(e)).rateOverride)).length
     const prior = original.filter(e => after.has(key(e)))
     const reordered = kept.some((e,i) => key(e) !== key(prior[i]))
     const change = [added && `新增 ${added} 条连线`,removed && `移除 ${removed} 条连线`,
       renamed && `修改 ${renamed} 个节点名称`,adjusted && `修改 ${adjusted} 个节点的流量倍率`,
-      reordered && '调整节点顺序'].filter(Boolean).join('，')
-    const syncMessage = data.pendingProfile ? `继续同步「${esc(profile.name)}」已保存的入口、中转账号和路由规则。` :
+      following && `${following} 个节点恢复跟随统一设置`,reordered && '调整节点顺序'].filter(Boolean).join('，')
+    const syncMessage = data.ratePending ? `继续同步「${esc(profile.name)}」尚未生效的流量倍率。` :
+      data.pendingProfile ? `继续同步「${esc(profile.name)}」已保存的入口、中转账号和路由规则。` :
       '按各套规则已保存的连线，重新核对所有用户的入口、中转账号和路由规则。'
     const message = sync ? syncMessage :
-      `「${esc(profile.name)}」${change}。保存后共 ${edges.length} 个节点，适用于 ${profile.userCount} 位用户和 ${profile.inviteCount} 份待使用邀请。${adjusted?'新倍率只影响后续用量。':''}${removed?'移除的节点将停止服务。':''}`
-    confirmAction(sync?'重新同步链路':'应用链路规则',message,sync?'重新同步':'保存并应用',async() => {
+      `「${esc(profile.name)}」${change}。保存后共 ${edges.length} 个节点，适用于 ${profile.userCount} 位用户和 ${profile.inviteCount} 份待使用邀请。${adjusted?'新倍率在同步完成后生效。以同步时的实际流量读数为界，此前的用量仍按原倍率计算。':''}${removed?'移除的节点将停止服务。':''}`
+    let verify = false, pending = false
+    confirmAction(sync?'重新同步链路':'应用链路规则',message,sync?'重新同步':'保存并应用',async form => {
       if (sync) await api('linksSync')
-      else await api('linksSave',{version:data.version,profileId:profile.id,
-        edges:edges.map(e => e.multiplier == null ? e : {...e,multiplier:rate(e)})})
+      else if (verify) {
+        // A dropped response may mean the change is already committed.
+        // Recheck the entire ordered profile without submitting it again.
+        let current
+        try { current = await api('linksGet',{detailsOnly:true}) }
+        catch { throw new Error('暂时无法核对保存结果。草稿已保留，请在恢复连接后重新核对。') }
+        const saved = current.profiles.find(p => p.id === profile.id)
+        if (!saved || !sameDetails(edges,saved.edges || [])) {
+          throw new Error('服务器上的规则与草稿不一致。草稿已保留，请稍后再次核对或返回编辑。')
+        }
+        pending = current.pending
+      } else {
+        try {
+          const result = await api('linksSave',{version:data.version,profileId:profile.id,
+            edges:edges.map(e => e.multiplier == null ? e : {...e,multiplier:rate(e)})})
+          pending = result?.pending
+        } catch (err) {
+          if (err.pending || err.status >= 400 && err.status < 500) throw err
+          verify = true
+          form.querySelector('[type=submit]').dataset.next = '核对保存结果'
+          throw new Error('未收到保存确认。草稿已保留，请先核对保存结果，无需重复提交。')
+        }
+      }
+      if (pending) return '链路规则已保存，正在后台同步。完成后请刷新客户端订阅。'
       if (adjusted && !added && !removed && !renamed && !reordered) return '流量倍率已更新，仅影响后续用量'
       return sync ? '已同步链路规则' : '已保存链路规则，请在客户端刷新订阅'
+    },async() => {
+      if (pending) return showLinkSync()
+      try { await refresh() }
+      catch { toast('链路规则已保存，但页面刷新失败。请在恢复连接后刷新页面。') }
     })
   }
   find('select').onchange = e => {
@@ -475,16 +557,24 @@ function editor(root, data, filter, profile, controls) {
   root.oninput = e => {
     const field = e.target, i = field.dataset.name ?? field.dataset.multiplier
     if (i == null) return
+    const prior = saved.get(key(edges[i]))
     if (field.dataset.multiplier != null) {
       edges[i] = {...edges[i],multiplier:field.value}
       const value = rate(edges[i])
+      if (value !== rate(shared(edges[i]))) edges[i].followRate = false
+      edges[i].rateOverride = value !== rate(shared(edges[i])) ||
+        !!prior?.rateOverride && value === rate(prior) && !edges[i].followRate
       field.setAttribute('aria-invalid', value === null)
       field.nextElementSibling.textContent = value === 0 ? '免费' : '倍'
     } else {
       const nodeName = field.value.trim()
-      edges[i] = {...edges[i],nodeName}
+      const differs = nodeName !== shared(edges[i]).nodeName
+      const followName = !differs && !!edges[i].followName
+      const nameOverride = differs || !!prior?.nameOverride && nodeName === prior.nodeName && !followName
+      edges[i] = {...edges[i],nodeName,followName,nameOverride}
       field.setAttribute('aria-invalid', invalidName(nodeName))
     }
+    field.closest('label').nextElementSibling.outerHTML = fieldMode(edges[i],Number(i),field.dataset.name != null)
     updateControls()
   }
   root.onclick = e => {
@@ -492,6 +582,15 @@ function editor(root, data, filter, profile, controls) {
     if (!b || b.disabled) return
     const d = b.dataset
     if (d.op === 'save' || d.op === 'sync') return apply(d.op === 'sync')
+    if (d.follow) {
+      const i = Number(d.index), edge = edges[i], base = shared(edge)
+      edges[i] = d.follow === 'name' ?
+        {...edge,nodeName:base.nodeName,nameOverride:false,followName:true} :
+        {...edge,multiplier:rate(base),rateOverride:false,followRate:true}
+      update()
+      find(`[data-${d.follow==='name'?'name':'multiplier'}="${i}"]`).focus()
+      return
+    }
     if (d.op === 'undo') {
       edges = original.slice()
       detached.clear()

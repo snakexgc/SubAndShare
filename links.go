@@ -33,8 +33,7 @@ type linkEdge struct {
 func (e linkEdge) cross() bool { return e.MachineID != e.ExitID }
 func (e linkEdge) hop() string { return e.ID + "-hop" }
 func (e linkEdge) equal(other linkEdge) bool {
-	return e.MachineID == other.MachineID && e.InboundID == other.InboundID &&
-		e.ExitID == other.ExitID && e.OutboundTag == other.OutboundTag
+	return e.route() == other.route()
 }
 
 func eligible(r inbound.Summary) bool {
@@ -62,9 +61,11 @@ func (m linkMachine) row(id int) (inbound.Summary, bool) {
 
 type linkInventory struct {
 	Version        string             `json:"version"`
+	GlobalLinks    []globalLink       `json:"globalLinks"`
 	Profiles       []profileInventory `json:"profiles"`
 	Machines       []linkMachine      `json:"machines"`
 	Pending        bool               `json:"pending"`
+	RatePending    bool               `json:"ratePending,omitempty"`
 	PendingProfile string             `json:"pendingProfile"`
 	Error          string             `json:"error,omitempty"`
 }
@@ -78,14 +79,31 @@ func (v linkInventory) machine(id string) linkMachine {
 	return linkMachine{Error: "服务器不存在"}
 }
 
-func (s *server) linkInventory(ctx context.Context, c config) linkInventory {
+// Keep the profile revision separate from the panel inventory. Editing
+// existing paths never needs to rediscover their endpoints or transit IDs.
+func (c config) localLinks() linkInventory {
 	v := linkInventory{Machines: []linkMachine{}, Pending: c.LinksPending, PendingProfile: c.PendingProfile, Error: c.LinksError}
+	v.RatePending = len(c.RateChanges) > 0
+	defaults := c.linkDefaults()
+	v.GlobalLinks = make([]globalLink, 0, len(defaults))
+	seen := make(map[linkRoute]bool)
 	for i, summary := range c.profileSummaries() {
-		v.Profiles = append(v.Profiles, profileInventory{summary, append([]linkEdge{}, c.Profiles[i].Edges...)})
+		v.Profiles = append(v.Profiles, profileInventory{summary, append([]linkEdge{}, c.Profiles[i].Edges...), defaults})
+		for _, e := range c.Profiles[i].Edges {
+			if !seen[e.route()] {
+				v.GlobalLinks = append(v.GlobalLinks, defaults[e.route()].globalLink)
+				seen[e.route()] = true
+			}
+		}
 	}
+	raw, _ := json.Marshal([]any{v.Profiles, v.GlobalLinks})
+	v.Version = fmt.Sprintf("%x", sha256.Sum256(raw))
+	return v
+}
+
+func (s *server) linkInventory(ctx context.Context, c config) linkInventory {
+	v := c.localLinks()
 	hash := sha256.New()
-	raw, _ := json.Marshal(v.Profiles)
-	hash.Write(raw)
 	for _, m := range c.Machines {
 		row := linkMachine{ID: m.ID, Targets: []string{}}
 		p, err := s.verifiedPanel(ctx, c, m.ID)
@@ -115,16 +133,23 @@ func (s *server) linkInventory(ctx context.Context, c config) linkInventory {
 		}
 		v.Machines = append(v.Machines, row)
 	}
-	v.Version = fmt.Sprintf("%x", hash.Sum(nil))
+	v.Version += fmt.Sprintf(".%x", hash.Sum(nil))
 	return v
+}
+
+func (e *linkEdge) cleanName() error {
+	e.NodeName = strings.TrimSpace(e.NodeName)
+	if e.NodeName != "" && (!validUsername(e.NodeName) || strings.ContainsAny(e.NodeName, "\u2028\u2029")) {
+		return errors.New("节点名称不能超过 64 个字符，不能包含换行或控制字符")
+	}
+	return nil
 }
 
 func validateEdges(v linkInventory, edges []linkEdge, old []linkEdge) ([]linkEdge, error) {
 	var result []linkEdge
 	for _, e := range edges {
-		e.NodeName = strings.TrimSpace(e.NodeName)
-		if e.NodeName != "" && (!validUsername(e.NodeName) || strings.ContainsAny(e.NodeName, "\u2028\u2029")) {
-			return nil, errors.New("节点名称不能超过 64 个字符，不能包含换行或控制字符")
+		if err := e.cleanName(); err != nil {
+			return nil, err
 		}
 		a, b := v.machine(e.MachineID), v.machine(e.ExitID)
 		r, ok := a.row(e.InboundID)
@@ -153,46 +178,69 @@ func validateEdges(v linkInventory, edges []linkEdge, old []linkEdge) ([]linkEdg
 	return result, nil
 }
 
-// validateEdges only reuses a path ID when both endpoints and the transit
-// inbound are unchanged. Reordering or naming those paths is local to the feed.
-func samePaths(before, after []linkEdge) bool {
+// Use only stored IDs. A duplicate or new endpoint requires full validation.
+func matchExistingPaths(before, after []linkEdge) bool {
 	if len(before) != len(after) {
 		return false
 	}
-	ids := make(map[string]multiplier, len(before))
-	for _, e := range before {
-		ids[e.ID] = e.rate()
-	}
-	for _, e := range after {
-		if ids[e.ID] != e.rate() {
+	seen := make(map[string]bool, len(before))
+	for i, e := range after {
+		j := slices.IndexFunc(before, e.equal)
+		if j < 0 || seen[before[j].ID] {
 			return false
 		}
+		after[i].ID, after[i].TransitID = before[j].ID, before[j].TransitID
+		seen[before[j].ID] = true
 	}
 	return true
 }
 
 func (s *server) manageLinks(ctx context.Context, c *config, action string, body []byte) (any, error) {
+	if action == "linksGlobalSave" {
+		return s.saveGlobalLinks(c, body)
+	}
 	if action == "linksSync" && c.hasPending() {
 		return true, s.resumePending(ctx, c)
+	}
+	if action == "linksSave" && len(c.RateChanges) > 0 {
+		return nil, errors.New("已保存的倍率正在后台同步，请稍后再修改")
 	}
 	if action != "linksGet" && !(action == "linksSave" && c.LinksPending && c.Rotation == nil && len(c.DetachKeys) == 0) {
 		if err := s.beforeEdit(ctx, c); err != nil {
 			return nil, err
 		}
 	}
-	v := s.linkInventory(ctx, *c)
 	var req struct {
 		Version, ProfileID, Name string
 		Edges                    []linkEdge
+		DetailsOnly              bool
+	}
+	// A browser that lost a save response only needs the persisted
+	// profiles. Do not wait for remote inventories to confirm that write.
+	if action == "linksGet" && json.Unmarshal(body, &req) == nil && req.DetailsOnly {
+		return c.localLinks(), nil
 	}
 	if action != "linksGet" && action != "linksSync" {
 		err := json.Unmarshal(body, &req)
 		if errors.Is(err, errMultiplier) {
 			return nil, err
 		}
-		if err != nil || req.Version != v.Version {
+		local, remote, ok := strings.Cut(req.Version, ".")
+		if err != nil || !ok || len(remote) != sha256.Size*2 || local != c.localLinks().Version {
 			return nil, errors.New("链路配置已变化，请刷新")
 		}
+		if action == "linksSave" && !c.LinksPending && req.Edges != nil {
+			if p := c.profile(req.ProfileID); p != nil && matchExistingPaths(p.Edges, req.Edges) {
+				if err := c.profileDetails(p, req.Edges, body); err != nil {
+					return nil, err
+				}
+				return s.saveLinkDetails(c, p, req.Edges)
+			}
+		}
+	}
+	v := s.linkInventory(ctx, *c)
+	if action != "linksGet" && action != "linksSync" && req.Version != v.Version {
+		return nil, errors.New("链路配置已变化，请刷新")
 	}
 	switch action {
 	case "linksGet":
@@ -228,11 +276,11 @@ func (s *server) manageLinks(ctx context.Context, c *config, action string, body
 			}
 			c.PendingInbound = nil
 		}
-		previous := p.Edges
-		p.Edges = edges
-		if !c.LinksPending && samePaths(previous, edges) {
-			return true, s.save(*c)
+		if err := c.profileDetails(p, edges, body); err != nil {
+			return nil, err
 		}
+		p.Edges = edges
+		c.storeLinkDefaults(c.linkDefaults())
 		// A repair within an interrupted global rotation must finish
 		// updating all users, including those in other profiles.
 		if c.LinksPending && c.PendingProfile == "" {
@@ -282,6 +330,7 @@ func (s *server) syncAllLinks(ctx context.Context, c *config) error {
 
 func (s *server) syncLinks(ctx context.Context, c *config, profileID string) error {
 	c.LinksPending, c.PendingProfile = true, profileID
+	c.LinkStages = nil
 	for i := range c.Users {
 		u := &c.Users[i]
 		if c.syncing(*u) && u.Pending == "" {
@@ -298,7 +347,9 @@ func (s *server) syncLinks(ctx context.Context, c *config, profileID string) err
 // entries that were already re-enabled before an interruption.
 func (s *server) finishLinkSync(ctx context.Context, c *config) error {
 	var err error
-	if len(c.DetachKeys) > 0 {
+	if len(c.RateChanges) > 0 {
+		err = s.applyRateChanges(ctx, c)
+	} else if len(c.DetachKeys) > 0 {
 		err = s.finishDetach(ctx, c)
 	} else if c.PendingInbound != nil {
 		err = s.applyInboundChange(ctx, c)
@@ -315,14 +366,22 @@ func (s *server) finishLinkSync(ctx context.Context, c *config) error {
 	c.LinksPending, c.PendingProfile, c.LinksError = false, "", ""
 	c.PendingInbound = nil
 	c.DetachKeys = nil
+	c.RateChanges = nil
+	c.LinkStages = nil
 	return s.save(*c)
 }
 
 func (s *server) applyLinks(ctx context.Context, c *config) error {
+	// An interrupted v1.3.0 rate edit may already have disabled entries.
+	// Complete its full route sync before enabling them. Checkpoint the
+	// expensive staging work even if it spans multiple retry windows.
+	if c.LinksPending && c.Rotation == nil && c.LinkStages == nil {
+		c.LinkStages = make(map[string]bool)
+	}
 	// During topology changes, stop old entries before replacing any rules.
 	for i := range c.Users {
 		u := &c.Users[i]
-		if u.Pending == "" {
+		if u.Pending == "" || c.LinkStages[u.ID] {
 			continue
 		}
 		// Keep the former panels in the durable plan even if a retry
@@ -338,6 +397,12 @@ func (s *server) applyLinks(ctx context.Context, c *config) error {
 		if err := s.stageUser(ctx, c, u); err != nil {
 			u.LastError = err.Error()
 			return err
+		}
+		if c.LinkStages != nil {
+			c.LinkStages[u.ID] = true
+			if err := s.save(*c); err != nil {
+				return err
+			}
 		}
 	}
 	if err := s.writeLinkRules(ctx, c); err != nil {
@@ -374,7 +439,7 @@ func (s *server) stageUser(ctx context.Context, c *config, u *subscriber) error 
 	// touching transit credentials or native routing rules.
 	for _, key := range slices.Sorted(maps.Keys(u.Panels)) {
 		b := u.Panels[key]
-		if b.Creating || b.Transit || b.Closing != nil {
+		if b.Creating || b.Transit || b.Closing != nil || c.LinkStages[ruleTag(linkEdge{ID: key}, *u)] {
 			continue
 		}
 		p, err := s.verifiedPanel(ctx, *c, b.MachineID)
@@ -446,6 +511,9 @@ func (s *server) stageUser(ctx context.Context, c *config, u *subscriber) error 
 	}
 	// Transit clients and their outbound credentials are ready first.
 	for _, e := range c.edgesFor(*u) {
+		if c.LinkStages[ruleTag(e, *u)] {
+			continue
+		}
 		if e.cross() {
 			k := e.hop()
 			x := u.native(e, k, u.Capped)
@@ -462,6 +530,9 @@ func (s *server) stageUser(ctx context.Context, c *config, u *subscriber) error 
 		x := u.native(e, e.ID, true)
 		if err := s.putBinding(ctx, c, u, e.ID, x); err != nil {
 			return err
+		}
+		if c.LinkStages != nil {
+			c.LinkStages[ruleTag(e, *u)] = true
 		}
 	}
 	return nil

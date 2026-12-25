@@ -171,12 +171,15 @@ func (s *server) resetPanels(ctx context.Context, c *config, u *subscriber) erro
 func (s *server) monitor(ctx context.Context) {
 	t := time.NewTicker(30 * time.Second)
 	defer t.Stop()
+	s.reconcile(ctx)
 	for {
-		s.reconcile(ctx)
 		select {
 		case <-ctx.Done():
 			return
+		case <-s.syncRequested:
+			s.retryPending(ctx)
 		case <-t.C:
+			s.reconcile(ctx)
 		}
 	}
 }

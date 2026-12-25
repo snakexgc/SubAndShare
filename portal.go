@@ -245,6 +245,10 @@ func (s *server) panelShare(ctx context.Context, c config, u subscriber, e linkE
 		out.usage = path.Usage
 		return
 	}
+	if c.RateChanges[ruleTag(e, u)] {
+		out.usage = s.lastUsage(u.Panels[e.ID])
+		return
+	}
 	b, ok := u.Panels[e.ID]
 	if !ok || b.Closing != nil || b.Creating || b.NextRecord != nil || !sameIDs(b.IDs, []int{e.InboundID}) {
 		out.err = subscription.ErrDenied
@@ -353,7 +357,7 @@ func (s *server) aggregate(ctx context.Context, c config, u subscriber) (portalD
 	var links []string
 	disabled := !u.Desired.Enable
 	for i, part := range parts {
-		if path := c.pathRotation(u, edges[i]); path != nil && !path.Entry {
+		if path := c.pathRotation(u, edges[i]); path != nil && !path.Entry || c.RateChanges[ruleTag(edges[i], u)] {
 			out.UsagePending = true
 		}
 		if part.err != nil {

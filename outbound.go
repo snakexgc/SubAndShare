@@ -39,6 +39,12 @@ func (s *server) manageOutbound(ctx context.Context, c *config, action string, b
 				}
 			}
 		}
+		for i := range c.LinkDefaults {
+			d := &c.LinkDefaults[i]
+			if d.ExitID == req.MachineID && d.OutboundTag == req.Tag {
+				d.OutboundTag = next
+			}
+		}
 		if saveErr := s.save(*c); saveErr != nil {
 			return nil, fmt.Errorf("出站已改名，但链路配置保存失败：%w", saveErr)
 		}

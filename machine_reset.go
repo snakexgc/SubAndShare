@@ -190,6 +190,7 @@ func (s *server) manageMachineReset(ctx context.Context, c *config, action strin
 	for i := range c.Profiles {
 		c.Profiles[i].Edges = slices.DeleteFunc(c.Profiles[i].Edges, func(e linkEdge) bool { return usesMachine(e, m.ID) })
 	}
+	c.storeLinkDefaults(c.linkDefaults())
 	if len(plan.keys) > 0 {
 		c.LinksPending, c.DetachKeys, c.LinkMachines = true, plan.keys, plan.peers
 		for i := range c.Users {

@@ -21,6 +21,13 @@ func applyGraph(t *testing.T, s *server, c *config, edges []linkEdge) {
 	if _, err := s.manage(t.Context(), c, "linksSave", raw); err != nil {
 		t.Fatal(err)
 	}
+	if len(c.RateChanges) != 0 {
+		s.retryPending(t.Context())
+		*c = recoveryConfig(t, s)
+		if c.hasPending() {
+			t.Fatal("rate change did not complete", c.LinksError)
+		}
+	}
 }
 
 func userAction(t *testing.T, s *server, c *config, action string, args jsonObj, want bool) {

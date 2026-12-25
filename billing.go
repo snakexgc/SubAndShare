@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"math/bits"
 	"strconv"
 	"strings"
 
+	"subandshare/internal/panel"
 	"subandshare/internal/subscription"
 )
 
@@ -134,6 +136,16 @@ func (u subscriber) native(e linkEdge, key string, capped bool) subscription.Inp
 	return subscription.Input{Total: total, ExpiryTime: u.Desired.ExpiryTime, Enable: u.Desired.Enable && !capped, InboundIDs: b.IDs}
 }
 
+func (b *panelBinding) changeRate(raw counter, next multiplier) error {
+	charged, ok := b.charge(raw)
+	if !ok {
+		return errors.New("无法核对倍率调整前的流量")
+	}
+	b.Checkpoint = &rateCheckpoint{Raw: raw, Charged: charged}
+	b.Multiplier = next
+	return nil
+}
+
 // Entries are already paused by stageUser. Freeze the old charge only after
 // verifying its owner, and persist it before updating any panel limits.
 func (s *server) setRates(ctx context.Context, c *config, u *subscriber) error {
@@ -156,12 +168,9 @@ func (s *server) setRates(ctx context.Context, c *config, u *subscriber) error {
 			if v.UUID != b.UUID || !sameIDs(v.InboundIDs, b.IDs) {
 				return subscription.ErrDenied
 			}
-			raw := counter{v.Up, v.Down}
-			charged, ok := b.charge(raw)
-			if !ok {
-				return errors.New("无法核对倍率调整前的流量")
+			if err := b.changeRate(counter{v.Up, v.Down}, next); err != nil {
+				return err
 			}
-			b.Checkpoint = &rateCheckpoint{Raw: raw, Charged: charged}
 		}
 		b.Multiplier = next
 		u.Panels[e.ID] = b
@@ -171,4 +180,152 @@ func (s *server) setRates(ctx context.Context, c *config, u *subscriber) error {
 		return s.save(*c)
 	}
 	return nil
+}
+
+// Name, order and rate edits leave the routing graph intact. Acknowledge
+// the durable plan without waiting for the user's own proxy to be updated.
+func (s *server) saveLinkDetails(c *config, p *linkProfile, edges []linkEdge) (any, error) {
+	rates := make(map[string]bool)
+	for i := range edges {
+		if err := edges[i].cleanName(); err != nil {
+			return nil, err
+		}
+		rates[edges[i].ID] = true
+	}
+	p.Edges = edges
+	if err := s.commitDetails(c, p.ID, rates); err != nil {
+		return nil, err
+	}
+	if len(c.RateChanges) > 0 {
+		return jsonObj{"pending": true}, nil
+	}
+	return true, nil
+}
+
+// One atomic save covers every affected profile and its per-user rate jobs.
+func (s *server) commitDetails(c *config, profileID string, rates map[string]bool) error {
+	changed := make(map[string]bool)
+	for _, u := range c.Users {
+		if profileID != "" && u.ProfileID != profileID {
+			continue
+		}
+		for _, e := range c.edgesFor(u) {
+			if !rates[e.ID] {
+				continue
+			}
+			b, ok := u.Panels[e.ID]
+			if !ok {
+				return subscription.ErrDenied
+			}
+			if b.Multiplier.resolved(b.Double) != e.rate() {
+				changed[ruleTag(e, u)] = true
+			}
+		}
+	}
+	if len(changed) == 0 {
+		return s.save(*c)
+	}
+	c.LinksPending, c.PendingProfile, c.RateChanges = true, profileID, changed
+	if err := s.save(*c); err != nil {
+		return err
+	}
+	select {
+	case s.syncRequested <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+func (s *server) updateRateLimit(ctx context.Context, c *config, u *subscriber, e linkEdge, p *panel.Client, hop bool) error {
+	key, id, number := e.ID, e.MachineID, e.InboundID
+	if hop {
+		key, id, number = e.hop(), e.ExitID, e.TransitID
+	}
+	b, ok := u.Panels[key]
+	if !ok || b.MachineID != id || b.Transit != hop || b.Creating || b.Closing != nil || b.NextRecord != nil || !sameIDs(b.IDs, []int{number}) {
+		return subscription.ErrDenied
+	}
+	v, err := subscription.Get(ctx, p, b.Record)
+	if err != nil {
+		return err
+	}
+	if v.UUID != b.UUID || !sameIDs(v.InboundIDs, b.IDs) {
+		return subscription.ErrDenied
+	}
+	if !hop {
+		raw := counter{v.Up, v.Down}
+		s.rememberUsage(b.Record, raw)
+		// Never move the billing boundary after a lost acknowledgement.
+		if b.Multiplier != e.rate() {
+			prior := b
+			if err := b.changeRate(raw, e.rate()); err != nil {
+				return err
+			}
+			u.Panels[key] = b
+			if err := s.save(*c); err != nil {
+				u.Panels[key] = prior
+				return err
+			}
+		}
+	}
+	return subscription.UpdateLimit(ctx, p, b.Record, v, u.native(e, key, u.Capped).Total)
+}
+
+// Check each server once per attempt. Persist progress per path so a slow
+// or unavailable panel cannot force a full replay of a large batch.
+func (s *server) applyRateChanges(ctx context.Context, c *config) error {
+	panels := make(map[string]*panel.Client)
+	failed := make(map[string]error)
+	var firstErr error
+	for i := range c.Users {
+		u := &c.Users[i]
+		for _, e := range c.edgesFor(*u) {
+			key := ruleTag(e, *u)
+			if !c.RateChanges[key] {
+				continue
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			apply := func(id string, hop bool) error {
+				if panels[id] == nil && failed[id] == nil {
+					panels[id], failed[id] = s.verifiedPanel(ctx, *c, id)
+				}
+				err := failed[id]
+				if err == nil {
+					err = s.updateRateLimit(ctx, c, u, e, panels[id], hop)
+				}
+				if errors.Is(err, context.DeadlineExceeded) {
+					failed[id] = err
+				}
+				if err != nil {
+					m, _ := c.machine(id)
+					return fmt.Errorf("%s · %w", m.Name, err)
+				}
+				return nil
+			}
+			err := apply(e.MachineID, false)
+			if err == nil && e.cross() {
+				err = apply(e.ExitID, true)
+			}
+			if err != nil {
+				if firstErr == nil {
+					firstErr = fmt.Errorf("节点倍率同步失败 · %s · %w", u.Name, err)
+				}
+				continue
+			}
+			delete(c.RateChanges, key)
+			// finishLinkSync commits the last deletion and LinksPending
+			// together. An empty queue must never become a topology sync.
+			if len(c.RateChanges) != 0 {
+				if err := s.save(*c); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if firstErr == nil && len(c.RateChanges) != 0 {
+		return subscription.ErrDenied
+	}
+	return firstErr
 }
