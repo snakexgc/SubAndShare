@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"subandshare/internal/panel"
@@ -92,7 +94,7 @@ func (s *server) user(ctx context.Context, c *config, action string, body []byte
 	}
 	switch action {
 	case "userRotate":
-		return true, s.rotateUser(ctx, c, idx, true)
+		return true, s.replaceSubscriptionLink(ctx, c, idx)
 	case "userReset":
 		if !u.Desired.Enable {
 			return nil, errors.New("请先启用用户")
@@ -171,30 +173,96 @@ func planIdentity(b *panelBinding) {
 	b.NextRecord, b.NextUUID = &next, subscription.NewUUID()
 }
 
-func planRotation(u *subscriber, changeLink bool) {
-	u.Pending = "轮换"
-	if changeLink {
-		u.Key = random(24)
+func (b *panelBinding) commitIdentity() {
+	b.Record, b.UUID, b.NextRecord, b.NextUUID = *b.NextRecord, b.NextUUID, nil, ""
+}
+
+// Only an explicit member/rotate or userRotate replaces the subscription token.
+// Save it with every planned identity before contacting the first panel.
+func (s *server) replaceSubscriptionLink(ctx context.Context, c *config, i int) error {
+	u := &c.Users[i]
+	if c.LinksPending && !c.independentOfRotation(*u) || slices.ContainsFunc(c.Users, func(u subscriber) bool { return u.Pending != "" }) {
+		return errors.New("请先完成待处理的同步任务")
 	}
+	if !u.Desired.Enable {
+		return errors.New("请先启用用户")
+	}
+	u.Pending, u.Key = "轮换", random(24)
 	for key, b := range u.Panels {
 		planIdentity(&b)
 		b.Outbound = nil
 		u.Panels[key] = b
 	}
-}
-
-func (s *server) rotateUser(ctx context.Context, c *config, i int, changeLink bool) error {
-	if c.LinksPending && !c.independentOfRotation(c.Users[i]) || slices.ContainsFunc(c.Users, func(u subscriber) bool { return u.Pending != "" }) {
-		return errors.New("请先完成待处理的同步任务")
-	}
-	if !c.Users[i].Desired.Enable {
-		return errors.New("请先启用用户")
-	}
-	planRotation(&c.Users[i], changeLink)
 	if err := s.save(*c); err != nil {
 		return err
 	}
 	return s.finishUser(ctx, c, i)
+}
+
+// Revoke old identities independently across panels. Serialize writes within
+// each panel and only mutate the shared plan after all workers have stopped.
+func (s *server) stageLinkReplacement(ctx context.Context, c *config, u *subscriber) error {
+	keys := slices.Sorted(maps.Keys(u.Panels))
+	byPanel := make(map[string][]int)
+	for i, key := range keys {
+		id := u.Panels[key].MachineID
+		byPanel[id] = append(byPanel[id], i)
+	}
+	errs := make([]error, len(keys))
+	var wg sync.WaitGroup
+	for id, indices := range byPanel {
+		wg.Go(func() {
+			p, err := s.verifiedPanel(ctx, *c, id)
+			for _, i := range indices {
+				errs[i] = err
+				if err == nil {
+					errs[i] = pauseAndRotate(ctx, p, u.Panels[keys[i]])
+				}
+			}
+		})
+	}
+	wg.Wait()
+	var firstErr error
+	for i, key := range keys {
+		b := u.Panels[key]
+		if errs[i] != nil {
+			if firstErr == nil {
+				m, _ := c.machine(b.MachineID)
+				firstErr = fmt.Errorf("%s：%w", m.Name, errs[i])
+			}
+		} else if b.NextRecord != nil {
+			b.commitIdentity()
+			u.Panels[key] = b
+		}
+	}
+	if err := s.save(*c); err != nil {
+		return err
+	}
+	return firstErr
+}
+
+// A lost reply may leave the new identity on the panel but the old one in
+// the vault. Verify the UUID and attachment before touching either record.
+func pauseAndRotate(ctx context.Context, p *panel.Client, b panelBinding) error {
+	v, committed, err := rotationClientView(ctx, p, b)
+	if err != nil {
+		return err
+	}
+	// Quota enforcement can disable just the traffic row on a live client.
+	if v.Enable || !committed && (v.Exhausted() || v.Expired()) {
+		r := b.Record
+		if committed && b.NextRecord != nil {
+			r = *b.NextRecord
+		}
+		v.Enable = false
+		if err := subscription.Update(ctx, p, r, v.Input); err != nil {
+			return err
+		}
+	}
+	if committed {
+		return nil
+	}
+	return subscription.Rotate(ctx, p, b.Record, *b.NextRecord, b.NextUUID)
 }
 
 func (s *server) finishUser(ctx context.Context, c *config, i int) error {
@@ -225,7 +293,7 @@ func (s *server) putBinding(ctx context.Context, c *config, u *subscriber, key s
 		if err = subscription.Rotate(ctx, p, b.Record, *b.NextRecord, b.NextUUID); err != nil {
 			return err
 		}
-		b.Record, b.UUID, b.NextRecord, b.NextUUID = *b.NextRecord, b.NextUUID, nil, ""
+		b.commitIdentity()
 		u.Panels[key] = b
 		if err = s.save(*c); err != nil {
 			return err
@@ -246,7 +314,7 @@ func (s *server) retire(ctx context.Context, c *config, u *subscriber, key strin
 	}
 	if b.NextRecord != nil {
 		if v, e := subscription.Get(ctx, p, *b.NextRecord); e == nil && v.UUID == b.NextUUID {
-			b.Record, b.UUID, b.NextRecord, b.NextUUID = *b.NextRecord, b.NextUUID, nil, ""
+			b.commitIdentity()
 			u.Panels[key] = b
 			if err = s.save(*c); err != nil {
 				return err

@@ -118,7 +118,7 @@ func (s *server) personalAction(w http.ResponseWriter, r *http.Request, action s
 			return
 		}
 		i := slices.IndexFunc(c.Users, func(x subscriber) bool { return x.ID == u.ID })
-		if err := s.rotateUser(r.Context(), &c, i, true); err != nil {
+		if err := s.replaceSubscriptionLink(r.Context(), &c, i); err != nil {
 			// The replacement key is already durable. Never expose panel
 			// diagnostics to members or invite them to rotate it again.
 			if errors.Is(err, errSaved) {

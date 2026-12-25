@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"subandshare/internal/panel"
 	"subandshare/internal/subscription"
 )
 
@@ -20,6 +21,120 @@ func recoveryConfig(t *testing.T, s *server) config {
 		t.Fatal(err)
 	}
 	return c
+}
+
+// Older global rotations used the same pending label as a personal link
+// replacement. A staged relay has already been prepared for its next entry.
+func TestLegacyGlobalRotationKeepsStagedTransit(t *testing.T) {
+	s, c, ids := setupPanels(t, previewPanels())
+	local, relay := rotationPaths(t, s, c, ids)
+	addMember(t, s, c, "legacy", true)
+	u := &c.Users[0]
+	entry := u.Panels[relay.ID]
+	p, err := s.verifiedPanel(t.Context(), *c, entry.MachineID)
+	if err != nil || stopPanel(t.Context(), p, entry) != nil {
+		t.Fatal("could not stage relay entry")
+	}
+	u.Pending, c.LinksPending = "轮换", true
+	c.LinkStages = map[string]bool{ruleTag(relay, *u): true}
+	b := u.Panels[local.ID]
+	planIdentity(&b)
+	u.Panels[local.ID] = b
+	if err := s.save(*c); err != nil {
+		t.Fatal(err)
+	}
+	s = newServer(s.vault)
+	s.retryPending(t.Context())
+	after := recoveryConfig(t, s)
+	now := after.Users[0]
+	if after.hasPending() || now.Key != u.Key || now.Panels[local.ID].UUID != b.NextUUID ||
+		!rotationClient(t, s, after, u.Panels[relay.hop()]).CanShare() {
+		t.Fatal("legacy rotation lost a staged relay or changed the public URL")
+	}
+	checkRotationFeed(t, s, u.Key, now.Panels[local.ID], entry)
+}
+
+func TestMemberRotationReplacesOnlineCredentialsWhileEntryOffline(t *testing.T) {
+	mock := previewPanels()
+	var offline atomic.Bool
+	s, c, ids := setupPanels(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if offline.Load() && strings.HasPrefix(r.URL.Path, "/a/") {
+			http.Error(w, "offline", http.StatusServiceUnavailable)
+			return
+		}
+		mock.ServeHTTP(w, r)
+	}))
+	applyGraph(t, s, c, []linkEdge{
+		{MachineID: ids[0], InboundID: 1, ExitID: ids[1], OutboundTag: "alternate"},
+		{MachineID: ids[1], InboundID: 2, ExitID: ids[1], OutboundTag: "direct"},
+		{MachineID: ids[2], InboundID: 3, ExitID: ids[2], OutboundTag: "direct"},
+	})
+	addMember(t, s, c, "rotate", true)
+	addMember(t, s, c, "unrelated", true)
+	before := c.Users[0]
+	edges := c.edgesFor(before)
+	setCounter(t, s, *c, before.Panels[edges[0].ID], 5, 8)
+	h := s.handler()
+	member := memberLogin(t, h, nil, before)
+	offline.Store(true)
+	checkAPI(t, h, member, "member/rotate", jsonObj{}, http.StatusAccepted)
+	pending := recoveryConfig(t, s)
+	planned := pending.Users[0]
+	if planned.Pending != "轮换" || planned.Key == before.Key {
+		t.Fatal("replacement URL and pending task were not saved together")
+	}
+	for _, key := range []string{before.Key, planned.Key} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("GET", "/login?"+key, nil))
+		if rec.Code != http.StatusNotFound {
+			t.Fatal("published a subscription during credential replacement")
+		}
+	}
+	for key, old := range before.Panels {
+		b := planned.Panels[key]
+		if old.MachineID == ids[0] {
+			if b.NextRecord == nil || b.NextUUID == "" {
+				t.Fatal("offline credential was not planned")
+			}
+			continue
+		}
+		if b.NextRecord != nil || b.Record.SubID == old.Record.SubID || b.UUID == old.UUID {
+			t.Fatal("offline entry blocked credential replacement on another panel")
+		}
+		if rotationClient(t, s, pending, b).Enable {
+			t.Fatal("new credential enabled before all routes were ready")
+		}
+	}
+
+	offline.Store(false)
+	s = newServer(s.vault)
+	s.reconcile(t.Context())
+	after := recoveryConfig(t, s)
+	u := after.Users[0]
+	if after.hasPending() || u.Key != planned.Key || !reflect.DeepEqual(after.Users[1], c.Users[1]) {
+		t.Fatal("recovery changed the planned URL or another subscriber", u.LastError)
+	}
+	for key, old := range before.Panels {
+		want, b := planned.Panels[key], u.Panels[key]
+		if want.NextRecord != nil {
+			want.Record, want.UUID = *want.NextRecord, want.NextUUID
+		}
+		if b.UUID != want.UUID || b.Record != want.Record || b.UUID == old.UUID || b.Record.SubID == old.Record.SubID ||
+			!rotationClient(t, s, after, b).CanShare() {
+			t.Fatal("did not activate the exact planned identity")
+		}
+		p, err := s.verifiedPanel(t.Context(), after, b.MachineID)
+		if err != nil || p.Do(t.Context(), "GET", "/clients/get/subId/"+old.Record.SubID, nil, nil) != panel.ErrNotFound {
+			t.Fatal("old native subscription ID still resolves")
+		}
+	}
+	checkRotationFeed(t, s, planned.Key, u.Panels[edges[0].ID], u.Panels[edges[1].ID], u.Panels[edges[2].ID])
+	if protocol, id, _ := rotationEntryRoute(t, s, after, u.Panels[edges[0].ID]); protocol != "vless" || id != u.Panels[edges[0].hop()].UUID {
+		t.Fatal("entry did not switch to the new transit identity")
+	}
+	if view, err := s.portalSnapshot(t.Context(), after, u); err != nil || view.Up != 10 || view.Down != 16 {
+		t.Fatal("lost usage while changing the subscription", err)
+	}
 }
 
 // Lose the response after the panel has committed a change. Only the durable

@@ -434,9 +434,12 @@ func (s *server) applyLinks(ctx context.Context, c *config) error {
 	return nil
 }
 
-func (s *server) stageUser(ctx context.Context, c *config, u *subscriber) error {
-	// Stage entries disabled, including existing credentials, before
-	// touching transit credentials or native routing rules.
+func (s *server) pauseEntries(ctx context.Context, c *config, u *subscriber) error {
+	// Legacy global rotations also used "轮换" during a full link sync.
+	// They must respect LinkStages and may be creating or retiring clients.
+	if u.Pending == "轮换" && (!c.LinksPending || c.Rotation != nil) {
+		return s.stageLinkReplacement(ctx, c, u)
+	}
 	for _, key := range slices.Sorted(maps.Keys(u.Panels)) {
 		b := u.Panels[key]
 		if b.Creating || b.Transit || b.Closing != nil || c.LinkStages[ruleTag(linkEdge{ID: key}, *u)] {
@@ -469,6 +472,15 @@ func (s *server) stageUser(ctx context.Context, c *config, u *subscriber) error 
 		if err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+func (s *server) stageUser(ctx context.Context, c *config, u *subscriber) error {
+	// Do not install new routes or enable any client until all entries
+	// are paused and any personal credential replacement has completed.
+	if err := s.pauseEntries(ctx, c, u); err != nil {
+		return err
 	}
 	want := map[string]bool{}
 	if u.Pending != "删除" {

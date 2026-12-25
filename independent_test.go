@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -65,6 +64,7 @@ func setCounter(t *testing.T, s *server, c config, b panelBinding, up, down int6
 
 func TestLinksSeparateNodesAndPrivateTransit(t *testing.T) {
 	s, c, ids := setupPanels(t, previewPanels())
+	c.PublicURL = "https://sub.example.com"
 	edges := []linkEdge{
 		{MachineID: ids[0], InboundID: 1, ExitID: ids[0], OutboundTag: "direct"},
 		{MachineID: ids[0], InboundID: 1, ExitID: ids[0], OutboundTag: "alternate"},
@@ -113,17 +113,24 @@ func TestLinksSeparateNodesAndPrivateTransit(t *testing.T) {
 	if err != nil || me.Up != 45 || me.Down != 70 {
 		t.Fatal("incorrect cross-server charge", me, err)
 	}
-	priorBindings := maps.Clone(u.Panels)
-	userAction(t, s, c, "userRotate", jsonObj{"id": u.ID}, true)
+	h := s.handler()
+	admin := adminCookie(t, h, "login", testAdminPassword)
+	checkAPI(t, h, admin, "userRotate", jsonObj{"id": u.ID}, 200)
+	*c = recoveryConfig(t, s)
 	next := c.Users[0]
-	if next.Key == u.Key {
-		t.Fatal("old subscription key remained")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", me.Link, nil))
+	if rec.Code != http.StatusNotFound || next.Key == u.Key || c.Users[1].Key != v.Key {
+		t.Fatal("expected only the selected user's old URL to be revoked")
 	}
-	for key, b := range next.Panels {
-		prior := priorBindings[key]
-		if b.UUID == prior.UUID || b.Record.SubID == prior.Record.SubID {
+	for key, prior := range u.Panels {
+		b := next.Panels[key]
+		if b.UUID == prior.UUID || b.Record.SubID == prior.Record.SubID || !rotationClient(t, s, *c, b).CanShare() {
 			t.Fatal("did not rotate private identity")
 		}
+	}
+	if proto, id, _ := rotationEntryRoute(t, s, *c, next.Panels[e.ID]); proto != "vless" || id != next.Panels[e.hop()].UUID {
+		t.Fatal("entry outbound did not switch to the new private transit UUID")
 	}
 	for key, b := range c.Users[1].Panels {
 		if b.UUID != v.Panels[key].UUID || b.Record != v.Panels[key].Record {
@@ -136,31 +143,39 @@ func TestLinksSeparateNodesAndPrivateTransit(t *testing.T) {
 	}
 	// A global rotation keeps the public subscription URLs so clients can
 	// refresh them, but changes every entry and relay identity.
-	before := map[string]map[string]string{}
-	keys := map[string]string{}
-	for i := range c.Users {
-		u := &c.Users[i]
-		keys[u.ID] = u.Key
-		before[u.ID] = map[string]string{}
-		for k, b := range u.Panels {
-			before[u.ID][k] = b.UUID
+	before := *c
+	checkFeeds := func() {
+		t.Helper()
+		for i, prior := range before.Users {
+			member := c.Users[i]
+			if member.ID != prior.ID || c.subscriptionURL(member.Key) != before.subscriptionURL(prior.Key) {
+				t.Fatal("subscription URL changed without a personal rotation")
+			}
+			var entries []panelBinding
+			for _, edge := range c.edgesFor(member) {
+				entries = append(entries, member.Panels[edge.ID])
+			}
+			checkRotationFeed(t, s, prior.Key, entries...)
 		}
-		planRotation(u, false)
 	}
-	if err := s.syncAllLinks(t.Context(), c); err != nil {
-		t.Fatal(err)
+	checkFeeds()
+	checkAPI(t, h, admin, "inboundRotate", rotationRequest{Items: rotationItems(t, s, before, ids)}, 200)
+	*c = recoveryConfig(t, s)
+	if c.hasPending() {
+		t.Fatal("global rotation did not complete", c.LinksError)
 	}
-	for _, u := range c.Users {
-		if u.Key != keys[u.ID] {
-			t.Fatal("global rotation changed refresh URL")
-		}
-		for k, b := range u.Panels {
-			if before[u.ID][k] == b.UUID {
-				t.Fatal("global rotation skipped a native UUID")
+	for i, member := range c.Users {
+		for key, old := range before.Users[i].Panels {
+			b := member.Panels[key]
+			if old.UUID == b.UUID || old.Record.SubID == b.Record.SubID || !rotationClient(t, s, *c, b).CanShare() {
+				t.Fatal("global rotation skipped a native identity")
 			}
 		}
+		checkRotationRelay(t, s, *c, member, e)
 	}
+	checkFeeds()
 	applyGraph(t, s, c, edges[3:])
+	checkFeeds()
 	if len(c.Users[0].Panels) != 1 || c.Users[0].Carried != (counter{45, 70}) {
 		t.Fatal("removed path did not preserve usage")
 	}

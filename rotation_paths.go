@@ -78,7 +78,7 @@ func (s *server) rotateBinding(ctx context.Context, c *config, u *subscriber, e 
 		}
 	}
 	if b.NextRecord != nil {
-		b.Record, b.UUID, b.NextRecord, b.NextUUID = *b.NextRecord, b.NextUUID, nil, ""
+		b.commitIdentity()
 		u.Panels[key] = b
 	}
 	if hop {
