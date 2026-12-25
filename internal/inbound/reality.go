@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"subandshare/internal/vless"
 )
 
 // The edit form is deliberately a projection. It never carries credentials,
@@ -131,9 +133,9 @@ type realityKeys struct {
 	Short                                           []string
 }
 
-func generateKeys(ctx context.Context, api API, mlkem bool) (realityKeys, error) {
+func generateKeys(ctx context.Context, api API, mode string) (realityKeys, error) {
 	var keys realityKeys
-	if mlkem {
+	if mode != "none" {
 		// Xray emits several modes in one call. Keep the exact pair from the
 		// same row. A different mode or a missing key must never become "none".
 		var response struct {
@@ -144,15 +146,14 @@ func generateKeys(ctx context.Context, api API, mlkem bool) (realityKeys, error)
 		}
 
 		for _, pair := range response.Auths {
-			if pair.ID == "mlkem768_random" {
+			if pair.ID == mode {
 				keys.Dec, keys.Enc = pair.Decryption, pair.Encryption
 				break
 			}
 		}
-		if !randomMLKEM(keys.Dec, keys.Enc) {
-			return keys, errors.New("3x-ui 未返回完整的 ML-KEM-768 (random) 加解密参数，请检查面板和 Xray 版本")
+		if mode == "" || vless.AuthID(keys.Dec, keys.Enc) != mode {
+			return keys, errors.New("3x-ui 未返回与所选模式匹配的 VLESS 加解密参数，请检查面板和 Xray 版本")
 		}
-
 	}
 	var cert struct{ PrivateKey, PublicKey string }
 	if err := api.Do(ctx, "GET", "/server/getNewX25519Cert", nil, &cert); err != nil {
@@ -186,7 +187,6 @@ func (k realityKeys) apply(settings, r object) {
 		r["settings"] = client
 	}
 	client["publicKey"], client["mldsa65Verify"], client["spiderX"] = k.Public, k.Verify, k.Spider
-	client["fingerprint"] = "chrome"
 }
 
 func newReality(ctx context.Context, api API, in Input) (object, error) {
@@ -194,7 +194,7 @@ func newReality(ctx context.Context, api API, in Input) (object, error) {
 	if err != nil {
 		return nil, err
 	}
-	keys, err := generateKeys(ctx, api, true)
+	keys, err := generateKeys(ctx, api, "mlkem768_random")
 	if err != nil {
 		return nil, err
 	}
@@ -213,7 +213,7 @@ func newReality(ctx context.Context, api API, in Input) (object, error) {
 	r := object{
 		"show": false, "xver": 0, "target": f.Target, "serverNames": names,
 		"maxTimediff": 0, "minClientVer": "", "maxClientVer": "",
-		"settings": object{"serverName": ""},
+		"settings": object{"serverName": "", "fingerprint": "chrome"},
 	}
 	body["streamSettings"] = object{
 		"network": "tcp", "security": "reality",
@@ -226,18 +226,6 @@ func newReality(ctx context.Context, api API, in Input) (object, error) {
 	keys.apply(body["settings"].(object), r)
 	// A new inbound has no separate realityWatch entry, so auto is off.
 	return body, nil
-}
-
-func randomMLKEM(dec, enc string) bool {
-	const prefix = "mlkem768x25519plus.random."
-	for _, s := range []string{dec, enc} {
-		rest, ok := strings.CutPrefix(s, prefix)
-		mode, key, sep := strings.Cut(rest, ".")
-		if !ok || !sep || mode == "" || key == "" {
-			return false
-		}
-	}
-	return true
 }
 
 func field(m object, key string) string { v, _ := m[key].(string); return v }
@@ -269,7 +257,11 @@ func realityDestination(r object) (string, string) {
 			names = append(names, s)
 		}
 	}
-	return field(r, "target"), strings.Join(names, ", ")
+	target := field(r, "target")
+	if target == "" {
+		target = field(r, "dest")
+	}
+	return target, strings.Join(names, ", ")
 }
 
 func GetReality(ctx context.Context, api API, id int) (Input, error) {
@@ -282,15 +274,33 @@ func GetReality(ctx context.Context, api API, id int) (Input, error) {
 	return Input{Remark: field(body, "remark"), ShareAddr: field(body, "shareAddr"), Port: port, Target: target, SNI: sni}, nil
 }
 
+var ErrWatchPending = errors.New("入站已保存，自动替换设置尚未应用")
+
+type watchConfig struct {
+	Auto   bool     `json:"auto"`
+	Spares []string `json:"spares"`
+}
+
+// Finish only the watch setting after a partial save. Read the current spare
+// list again rather than replaying an old inbound or overwriting new spares.
+func DisableWatch(ctx context.Context, api API, id int) error {
+	var watch watchConfig
+	if err := api.Do(ctx, "GET", fmt.Sprintf("/realityWatch/status/%d", id), nil, &watch); err != nil {
+		return err
+	}
+	if !watch.Auto {
+		return nil
+	}
+	watch.Auto = false
+	return api.Do(ctx, "POST", fmt.Sprintf("/realityWatch/save/%d", id), watch, nil)
+}
+
 func UpdateReality(ctx context.Context, api API, id int, in Input) error {
 	f, names, err := realityInput(in)
 	if err != nil {
 		return err
 	}
-	var watch struct {
-		Auto   bool     `json:"auto"`
-		Spares []string `json:"spares"`
-	}
+	var watch watchConfig
 	if err := api.Do(ctx, "GET", fmt.Sprintf("/realityWatch/status/%d", id), nil, &watch); err != nil {
 		return fmt.Errorf("读取 REALITY 自动替换设置失败。%w", err)
 	}
@@ -306,12 +316,16 @@ func UpdateReality(ctx context.Context, api API, id int, in Input) error {
 		return err
 	}
 	if err := api.Do(ctx, "POST", fmt.Sprintf("/inbounds/update/%d", id), body, nil); err != nil {
-		return err
+		// A dropped response can follow a committed update. Only continue
+		// with the dependent work after confirming the complete edit.
+		if current, readErr := GetReality(ctx, api, id); readErr != nil || current != f {
+			return err
+		}
 	}
 	if watch.Auto {
 		watch.Auto = false
 		if err := api.Do(ctx, "POST", fmt.Sprintf("/realityWatch/save/%d", id), watch, nil); err != nil {
-			return fmt.Errorf("入站已保存，但自动替换关闭失败，请重试。%w", err)
+			return fmt.Errorf("%w。%w", ErrWatchPending, err)
 		}
 	}
 	return nil

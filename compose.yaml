@@ -1,6 +1,6 @@
 services:
   subandshare:
-    image: ${SAS_IMAGE:-subandshare:local}
+    image: ${SAS_IMAGE:-ghcr.io/snakexgc/subandshare:latest}
     restart: unless-stopped
     stop_grace_period: 150s
     ports:

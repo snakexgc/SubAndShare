@@ -87,10 +87,11 @@ func (s *server) saveMachine(ctx context.Context, c *config, f formMachine, test
 
 	m.GUID = st.GUID
 	result := jsonObj{"version": st.Version, "guid": st.GUID}
-	readInbounds(ctx, p, result)
+	rows := readInbounds(ctx, p, result)
 	if test {
 		return result, nil
 	}
+	m.Traffic, _ = old.Traffic.sample(monthNow(), rows)
 	for _, v := range c.Machines {
 		if v.ID != m.ID && (v.GUID == m.GUID || v.Config.URL == u || strings.EqualFold(name, v.Name)) {
 			return nil, errors.New("服务器名称、地址或 GUID 已存在")
@@ -182,7 +183,7 @@ func (s *server) removeMachine(c *config, id string) error {
 			return errors.New("请先删除使用此服务器的链路")
 		}
 	}
-	if c.LinksPending || slices.Contains(c.LinkMachines, id) {
+	if c.LinksPending || slices.Contains(c.LinkMachines, id) || slices.Contains(c.PendingApply, id) {
 		return errors.New("请先完成链路同步")
 	}
 	for _, u := range c.Users {
@@ -246,7 +247,9 @@ func (s *server) state(ctx context.Context, c config) jsonObj {
 	}
 	wg.Wait()
 	rows := []localInbound{}
+	month := monthNow()
 	for i, list := range catalogs {
+		machines[i]["monthTraffic"] = c.Machines[i].Traffic.summary(month, list)
 		for _, r := range list {
 			if r.NodeID == 0 {
 				rows = append(rows, localInbound{c.Machines[i].ID, r})
@@ -271,6 +274,9 @@ func (s *server) state(ctx context.Context, c config) jsonObj {
 					continue
 				}
 				r, ok := stats[i][b.Record.Email]
+				if ok && !b.Transit && r.SubID == b.Record.SubID && r.Traffic != nil && r.Traffic.Up >= 0 && r.Traffic.Down >= 0 {
+					s.rememberUsage(b.Record, *r.Traffic)
+				}
 				if !ok || r.SubID != b.Record.SubID || r.Traffic == nil || !u.addUsage(&usage, key, *r.Traffic) {
 					unavailable = append(unavailable, m.Name)
 				}
@@ -283,10 +289,16 @@ func (s *server) state(ctx context.Context, c config) jsonObj {
 		x := u.Desired
 		users = append(users, jsonObj{"id": u.ID, "name": u.Name, "enable": x.Enable, "monthly": x.Monthly,
 			"total": x.Total, "expiryTime": x.ExpiryTime, "grants": grants, "profileId": u.ProfileID, "nodeCount": len(edges), "up": usage.Up, "down": usage.Down,
-			"link": c.subscriptionURL(u.Key), "pending": u.Pending, "error": issue, "capped": u.Capped, "account": u.Account.summary()})
+			"link": c.subscriptionURL(u.Key), "pending": u.Pending, "resetUnconfirmed": u.ResetInFlight != "", "error": issue, "capped": u.Capped, "account": u.Account.summary()})
+	}
+	var batch string
+	var pending []string
+	if c.Rotation != nil {
+		batch, pending = c.Rotation.Batch, c.rotationPending()
 	}
 	return jsonObj{"machines": machines, "inbounds": rows, "users": users, "profiles": c.profileSummaries(), "invites": c.inviteSummaries(),
-		"publicURL": c.PublicURL, "portalURL": c.PublicURL + "/", "adminUsername": c.AdminUsername, "linksPending": c.LinksPending}
+		"rotationBatch": batch, "rotationPending": pending, "rotationVersion": c.rotationVersion(),
+		"publicURL": c.PublicURL, "portalURL": c.PublicURL + "/", "adminUsername": c.AdminUsername, "linksPending": c.LinksPending, "syncPending": c.hasPending(), "syncError": c.LinksError}
 }
 
 func (s *server) manage(ctx context.Context, c *config, action string, b []byte) (any, error) {
@@ -294,6 +306,12 @@ func (s *server) manage(ctx context.Context, c *config, action string, b []byte)
 		return s.state(ctx, *c), nil
 	}
 	switch action {
+	case "machineResetPreview", "machineReset":
+		return s.manageMachineReset(ctx, c, action, b)
+	case "syncStatus":
+		return c.hasPending(), nil
+	case "syncNow":
+		return true, s.resumePending(ctx, c)
 	case "inviteCreate", "inviteRevoke":
 		return s.manageInvite(c, action, b)
 	case "accountSet", "accountRevoke", "accountPassword":
@@ -303,7 +321,12 @@ func (s *server) manage(ctx context.Context, c *config, action string, b []byte)
 		if err := json.Unmarshal(b, &f); err != nil {
 			return nil, err
 		}
-		return s.saveMachine(ctx, c, f, action == "machineTest")
+		result, err := s.saveMachine(ctx, c, f, action == "machineTest")
+		if err == nil && action == "machineSave" && c.hasPending() {
+			// Credentials or connectivity may just have been repaired.
+			_ = s.resumePending(ctx, c)
+		}
+		return result, err
 	case "publicURL":
 		var f struct{ URL string }
 		if err := json.Unmarshal(b, &f); err != nil {
@@ -327,24 +350,32 @@ func (s *server) manage(ctx context.Context, c *config, action string, b []byte)
 	}
 
 	if strings.HasPrefix(action, "inbound") {
-		return s.manageInbound(ctx, *c, action, b)
+		return s.manageInbound(ctx, c, action, b)
 	}
 	if strings.HasPrefix(action, "links") {
 		return s.manageLinks(ctx, c, action, b)
 	}
 	if strings.HasPrefix(action, "outboundSource") {
-		return s.manageOutboundSources(ctx, *c, action, b)
+		return s.manageOutboundSources(ctx, c, action, b)
 	}
 	if strings.HasPrefix(action, "outbound") {
-		return s.manageOutbound(ctx, *c, action, b)
+		return s.manageOutbound(ctx, c, action, b)
 	}
 	if strings.HasPrefix(action, "user") {
+		if action != "userRetry" && c.Rotation == nil {
+			if err := s.beforeEdit(ctx, c); err != nil {
+				return nil, err
+			}
+		}
 		return s.user(ctx, c, action, b)
 	}
 	if action == "machineDelete" {
 		var req struct{ ID string }
 		if json.Unmarshal(b, &req) != nil {
 			return nil, errors.New("无效参数")
+		}
+		if err := s.beforeEdit(ctx, c); err != nil {
+			return nil, err
 		}
 		return true, s.removeMachine(c, req.ID)
 	}

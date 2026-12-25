@@ -1,4 +1,4 @@
-import {api, state, esc, icon, on, modal, confirmAction, refresh} from './ui.js'
+import {api, state, esc, icon, on, modal, confirmAction} from './ui.js'
 
 let entryFilter = ''
 let activeProfileId = 'default'
@@ -12,6 +12,12 @@ export function renderLinks() {
 }
 
 const cross = e => e.machineId !== e.exitId
+const defaultRate = e => cross(e) ? 2 : 1
+// Keep incomplete input intact across reordering, filtering and reconnection.
+function rate(e) {
+  const value = String(e.multiplier ?? defaultRate(e)).trim().replace(',', '.')
+  return /^(?:\d+(?:\.\d{0,2})?|\.\d{1,2})$/.test(value) && Number(value) <= 100 ? Number(value) : null
+}
 const key = e => JSON.stringify([e.machineId,e.inboundId,e.exitId,e.outboundTag])
 const matchSource = (e,r) => e.machineId === r.machineId && e.inboundId === r.id
 const matchTarget = (e,t) => e.exitId === t.exitId && e.outboundTag === t.outboundTag
@@ -25,6 +31,88 @@ function unavailable(r) {
   if (r.protocol !== 'vless' || !['tcp','raw'].includes(r.network) || r.security !== 'reality') return '需要 VLESS + REALITY'
   if (!r.vision) return '未开启 Vision'
   return ''
+}
+
+// Only the grip captures a pointer. Text selection, buttons and touch scrolling
+// elsewhere on a row keep their native behavior. Commit once on release.
+function bindSort(list, drop) {
+  list.onpointerdown = start => {
+    const grip = start.target.closest('[data-drag]')
+    if (!grip || start.button || !start.isPrimary) return
+    start.preventDefault()
+    const row = grip.closest('.lk-item'), rows = [...list.children]
+    const from = rows.indexOf(row)
+    const top = list.getBoundingClientRect().top
+    const boxes = rows.map(el => el.getBoundingClientRect())
+    const box = boxes[from]
+    const listeners = new AbortController()
+    const options = {signal:listeners.signal}
+    let to = from, pointerY = start.clientY, frame
+
+    function preview() {
+      if (!grip.isConnected) return finish()
+      const area = list.getBoundingClientRect()
+      // Measure against the original slots even while the page scrolls.
+      const y = pointerY + top - area.top
+      const shift = Math.max(top-box.top, Math.min(y-start.clientY, boxes.at(-1).bottom-box.bottom))
+      row.style.transform = `translateY(${shift}px)`
+      const target = boxes.findIndex(r => y < r.bottom)
+      const next = target < 0 ? rows.length-1 : target
+      if (next !== to) {
+        to = next
+        rows.forEach((el,i) => {
+          if (i === from) return
+          const dir = i >= to && i < from ? 1 : i <= to && i > from ? -1 : 0
+          el.style.transform = dir ? `translateY(${dir*box.height}px)` : ''
+        })
+      }
+      const speed = pointerY < 56 && area.top < 0 ? pointerY-56 :
+        pointerY > innerHeight-56 && area.bottom > innerHeight ? pointerY-innerHeight+56 : 0
+      if (speed) {
+        window.scrollBy(0, Math.sign(speed) * Math.min(16, Math.ceil(Math.abs(speed)/3)))
+        frame = requestAnimationFrame(preview)
+      }
+    }
+
+    function finish(event) {
+      cancelAnimationFrame(frame)
+      listeners.abort()
+      if (grip.hasPointerCapture(start.pointerId)) grip.releasePointerCapture(start.pointerId)
+      row.classList.remove('lk-dragging')
+      list.classList.remove('lk-sorting')
+      for (const el of rows) el.style.transform = ''
+      if (event?.type === 'pointerup' && from !== to && grip.isConnected) drop(from, to)
+    }
+
+    grip.setPointerCapture(start.pointerId)
+    // A quick touch drag can otherwise consume the next tap as a flick stop.
+    if (start.pointerType === 'touch') grip.addEventListener('touchmove', event => {
+      if (event.cancelable) event.preventDefault()
+    }, {...options,passive:false})
+    grip.addEventListener('pointermove', event => {
+      if (event.pointerId !== start.pointerId) return
+      pointerY = event.clientY
+      if (!row.classList.contains('lk-dragging')) {
+        if (Math.abs(pointerY-start.clientY) < 5) return
+        list.classList.add('lk-sorting')
+        row.classList.add('lk-dragging')
+      }
+      cancelAnimationFrame(frame)
+      preview()
+    }, options)
+    for (const type of ['pointerup','pointercancel','lostpointercapture']) {
+      grip.addEventListener(type, event => {
+        if (event.pointerId === start.pointerId) finish(event)
+      }, options)
+    }
+    window.addEventListener('blur', finish, options)
+    window.addEventListener('keydown', event => {
+      if (event.key === 'Escape') {
+        event.stopPropagation()
+        finish()
+      }
+    }, {...options,capture:true})
+  }
 }
 
 export async function mountLinks() {
@@ -69,7 +157,7 @@ function profilePicker(root, data, filter) {
     add.disabled = rename.disabled = dirty || data.pending
     remove.disabled = add.disabled || !!blocked
     remove.title = blocked || '删除规则'
-    const hint = data.pendingProfile ? '当前规则同步未完成。请重试同步或修改连线后保存，完成后可切换规则。' :
+    const hint = data.pendingProfile ? '后台正在同步当前规则。完成后可切换规则，也可修改连线后保存。' :
       dirty ? '请先保存或撤销节点更改，再切换或管理规则。' :
       `${userCount} 位用户 · ${inviteCount} 份待使用邀请。可在「订阅用户」中为用户或邀请选择规则。`
     if (scope.textContent !== hint) scope.textContent = hint
@@ -126,8 +214,8 @@ function editor(root, data, filter, profile, controls) {
   const sourceOf = e => sources.find(r => matchSource(e,r))
   const targetOf = e => targets.find(t => matchTarget(e,t))
   const hop = id => sources.find(r => r.machineId === id && r.id === machine(id)?.firstInboundId)
-  const original = (profile.edges || []).map(({machineId,inboundId,exitId,outboundTag,nodeName=''}) =>
-    ({machineId,inboundId,exitId,outboundTag,nodeName}))
+  const original = (profile.edges || []).map(({machineId,inboundId,exitId,outboundTag,nodeName='',multiplier}) =>
+    ({machineId,inboundId,exitId,outboundTag,nodeName,multiplier}))
   const detached = new Map()
   let edges = original.slice(), selected = null
   if (!machine(filter)) filter = ''
@@ -157,7 +245,7 @@ function editor(root, data, filter, profile, controls) {
     </div>`
   }
   const warnings = machines.flatMap(m => m.error ? [m.name+' · '+m.error] : [])
-  if (data.error || data.pending) warnings.unshift(data.error || '链路未应用完成，请重试同步或修改连线后保存。')
+  if (data.pending && !state.syncPending) warnings.unshift(data.error || '后台正在同步链路规则。')
   root.innerHTML = `<div class="lk-bar">
     <div class="lk-count" role="status"></div>
     <div class="actions">
@@ -177,16 +265,18 @@ function editor(root, data, filter, profile, controls) {
         ${machines.map(row).join('')}
       </div>
     </div>
-    <div class="lk-key"><span>本机出站 · 1 倍</span><span>跨机中转 · 2 倍</span>
+    <div class="lk-key"><span>本机出站 · 默认 1 倍</span><span>跨机中转 · 默认 2 倍</span>
       <p>每条连线生成一个节点。跨机时，每位用户在目标服务器的首个入站拥有独立中转账号。</p>
     </div>
     <details class="lk-list" open><summary></summary>
-      <p class="hint">名称留空时自动生成。节点按列表顺序显示，流量提示固定在订阅末尾。<span></span></p>
+      <p class="hint">拖动序号或用箭头排序。名称留空时自动生成，流量提示固定在订阅顶部。<span></span><br>
+        流量倍率可设为 0 到 100，最多两位小数。0 表示免费，修改只影响后续用量。</p>
       <div class="lk-items"></div>
     </details>`
   const find = selector => root.querySelector(selector)
   const all = selector => [...root.querySelectorAll(selector)]
   const board = find('.lk-board')
+  const list = find('.lk-items')
   const inputButtons = all('[data-source]')
   const outputs = all('[data-target]')
   const buttonFor = r => find(`[data-source="${sources.indexOf(r)}"]`)
@@ -212,28 +302,33 @@ function editor(root, data, filter, profile, controls) {
       const move = (action,title,disabled) => `<button class="icon" data-move="${action}" data-index="${i}"
         title="${title}" aria-label="${title}节点 ${i+1}" ${disabled?'disabled':''}>${icon(action)}</button>`
       return `<div class="lk-item">
-        <span class="lk-position">${i+1}</span>
+        <span class="lk-position" ${indices.length>1?`data-drag="${i}" title="拖动排序"`:''}>
+          <svg aria-hidden="true" viewBox="0 0 16 20"><path d="M5 4h.01M11 4h.01M5 10h.01M11 10h.01M5 16h.01M11 16h.01"/></svg>${i+1}</span>
         <div class="lk-path-info"><strong>${esc(route)}</strong>
         ${invalid?'<div class="hint warning">链路配置不可用，请核对服务器或移除此连线。</div>':
         cross(e)?`<div class="hint">中转入站 · ${esc(label(first))} · 端口 ${first.port}</div>`:''}</div>
-        <span class="tag ${cross(e)?'blue':''}">${cross(e)?'2':'1'} 倍</span>
         <label class="lk-name"><input data-name="${i}" aria-label="节点 ${i+1} 名称" autocomplete="off" spellcheck="false"
           value="${esc(e.nodeName)}" placeholder="${esc(auto)}" title="默认名称 · ${esc(auto)}" aria-invalid="${invalidName(e.nodeName)}">
           <span class="hint warning">最多 64 个字符，不能包含换行或控制字符。</span></label>
+        <label class="lk-rate"><input data-multiplier="${i}" aria-label="节点 ${i+1} 流量倍率" inputmode="decimal" autocomplete="off"
+          value="${esc(e.multiplier ?? defaultRate(e))}" title="流量倍率 · 默认 ${defaultRate(e)} 倍"
+          aria-invalid="${rate(e)===null}" aria-errormessage="lk-rate-error-${i}">
+          <span class="lk-unit">${rate(e)===0?'免费':'倍'}</span>
+          <span id="lk-rate-error-${i}" class="hint warning">请输入 0 到 100，最多两位小数。</span></label>
         <div class="lk-actions">
           ${move('first','置顶',index===0)}${move('up','上移',index===0)}${move('down','下移',index===indices.length-1)}
           <button class="icon" data-remove="${i}" title="移除连线" aria-label="移除连线 ${esc(route)}">${icon('trash')}</button>
         </div></div>`
     }).join('')
-    find('.lk-list summary').textContent = '链路明细（'+indices.length+'） · 节点名称与排序'
+    find('.lk-list summary').textContent = '链路明细（'+indices.length+'） · 节点名称、倍率与排序'
     find('.lk-list p span').textContent = filter ? '筛选时仅调整可见节点，序号为完整列表中的位置。' : ''
-    find('.lk-items').innerHTML = items || '<div class="hint">暂无连线。选择入站和出站来创建节点。</div>'
+    list.innerHTML = items || '<div class="hint">暂无连线。选择入站和出站来创建节点。</div>'
     if (missing) find('.lk-list').open = true
   }
 
   function updateControls() {
     const dirty = edges.length !== original.length ||
-      edges.some((e,i) => key(e) !== key(original[i]) || e.nodeName !== original[i].nodeName)
+      edges.some((e,i) => key(e) !== key(original[i]) || e.nodeName !== original[i].nodeName || rate(e) !== rate(original[i]))
     controls(dirty)
     find('.lk-count').innerHTML = `<strong>${edges.length}</strong> 个节点 <span>含 ${edges.filter(cross).length} 条跨机中转</span>
       ${dirty?'<span class="tag amber">未保存</span>':''}`
@@ -260,7 +355,7 @@ function editor(root, data, filter, profile, controls) {
       const active = selected && edgesFor(selected).some(e => matchTarget(e,t))
       const relay = selected && selected.machineId !== t.exitId
       const info = !selected?'先选择入站':active?'点击断开':!canLink(t)?'首个入站不可用，无法中转':
-        relay?'跨机中转 · 2 倍流量':'本机出站 · 1 倍流量'
+        relay?'跨机中转 · 默认 2 倍流量':'本机出站 · 默认 1 倍流量'
       b.disabled = !active && !canLink(t)
       b.title = b.getAttribute('aria-label')+' · '+info
       b.setAttribute('aria-pressed',!!active)
@@ -319,55 +414,56 @@ function editor(root, data, filter, profile, controls) {
     update()
   }
 
-  function moveNode(i, action) {
+  function reorder(indices, from, to) {
     // Keep filtered-out paths in their original slots.
-    const indices = positions(), from = indices.indexOf(i)
-    const to = action === 'first' ? 0 : from + (action === 'up' ? -1 : 1)
     const ordered = indices.map(j => edges[j])
     ordered.splice(to, 0, ...ordered.splice(from, 1))
     indices.forEach((j,k) => { edges[j] = ordered[k] })
     update()
+  }
+
+  bindSort(list, (from, to) => reorder(positions(), from, to))
+
+  function moveNode(i, action) {
+    const indices = positions(), from = indices.indexOf(i)
+    const to = action === 'first' ? 0 : from + (action === 'up' ? -1 : 1)
+    reorder(indices, from, to)
     const row = find(`[data-name="${indices[to]}"]`).closest('.lk-item')
     const button = row.querySelector(`[data-move="${action}"]:enabled`) || row.querySelector('[data-move]:enabled')
     button.focus()
   }
 
   function apply(sync) {
-    const invalid = edges.findIndex(e => invalidName(e.nodeName))
+    const invalid = edges.findIndex(e => invalidName(e.nodeName) || rate(e) === null)
     if (!sync && invalid !== -1) {
       if (!visible(edges[invalid])) {
         filter = find('select').value = ''
         update()
       }
       find('.lk-list').open = true
-      find(`[data-name="${invalid}"]`).focus()
+      find('.lk-item input[aria-invalid=true]').focus()
       return
     }
-    const before = new Map(original.map(e => [key(e),e.nodeName]))
+    const before = new Map(original.map(e => [key(e),e]))
     const after = new Set(edges.map(key))
     const kept = edges.filter(e => before.has(key(e)))
     const added = edges.length-kept.length, removed = original.length-kept.length
-    const renamed = kept.filter(e => e.nodeName !== before.get(key(e))).length
+    const renamed = kept.filter(e => e.nodeName !== before.get(key(e)).nodeName).length
+    const adjusted = kept.filter(e => rate(e) !== rate(before.get(key(e)))).length
     const prior = original.filter(e => after.has(key(e)))
     const reordered = kept.some((e,i) => key(e) !== key(prior[i]))
     const change = [added && `新增 ${added} 条连线`,removed && `移除 ${removed} 条连线`,
-      renamed && `修改 ${renamed} 个节点名称`,reordered && '调整节点顺序'].filter(Boolean).join('，')
+      renamed && `修改 ${renamed} 个节点名称`,adjusted && `修改 ${adjusted} 个节点的流量倍率`,
+      reordered && '调整节点顺序'].filter(Boolean).join('，')
     const syncMessage = data.pendingProfile ? `继续同步「${esc(profile.name)}」已保存的入口、中转账号和路由规则。` :
       '按各套规则已保存的连线，重新核对所有用户的入口、中转账号和路由规则。'
     const message = sync ? syncMessage :
-      `「${esc(profile.name)}」${change}。保存后共 ${edges.length} 个节点，适用于 ${profile.userCount} 位用户和 ${profile.inviteCount} 份待使用邀请。${removed?'移除的节点将停止服务。':''}`
+      `「${esc(profile.name)}」${change}。保存后共 ${edges.length} 个节点，适用于 ${profile.userCount} 位用户和 ${profile.inviteCount} 份待使用邀请。${adjusted?'新倍率只影响后续用量。':''}${removed?'移除的节点将停止服务。':''}`
     confirmAction(sync?'重新同步链路':'应用链路规则',message,sync?'重新同步':'保存并应用',async() => {
-      try {
-        if (sync) await api('linksSync')
-        else await api('linksSave',{version:data.version,profileId:profile.id,edges})
-      } catch(err) {
-        // A failed panel write can leave a durable operation waiting for a retry.
-        if (root.isConnected && !err.message.includes('重试')) {
-          const latest = await api('linksGet').catch(()=>null)
-          if (latest?.pending) await refresh()
-        }
-        throw err
-      }
+      if (sync) await api('linksSync')
+      else await api('linksSave',{version:data.version,profileId:profile.id,
+        edges:edges.map(e => e.multiplier == null ? e : {...e,multiplier:rate(e)})})
+      if (adjusted && !added && !removed && !renamed && !reordered) return '流量倍率已更新，仅影响后续用量'
       return sync ? '已同步链路规则' : '已保存链路规则，请在客户端刷新订阅'
     })
   }
@@ -377,11 +473,18 @@ function editor(root, data, filter, profile, controls) {
     update()
   }
   root.oninput = e => {
-    const field = e.target, i = field.dataset.name
+    const field = e.target, i = field.dataset.name ?? field.dataset.multiplier
     if (i == null) return
-    const nodeName = field.value.trim()
-    edges[i] = {...edges[i],nodeName}
-    field.setAttribute('aria-invalid', invalidName(nodeName))
+    if (field.dataset.multiplier != null) {
+      edges[i] = {...edges[i],multiplier:field.value}
+      const value = rate(edges[i])
+      field.setAttribute('aria-invalid', value === null)
+      field.nextElementSibling.textContent = value === 0 ? '免费' : '倍'
+    } else {
+      const nodeName = field.value.trim()
+      edges[i] = {...edges[i],nodeName}
+      field.setAttribute('aria-invalid', invalidName(nodeName))
+    }
     updateControls()
   }
   root.onclick = e => {

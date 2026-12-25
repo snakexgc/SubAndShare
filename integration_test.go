@@ -710,4 +710,74 @@ func TestNativePanels(t *testing.T) {
 		checkLabInventory(t, s, c, panels, accounts...)
 	}
 	t.Log("verified independent profile assignments and changes on shared panels, stable URLs and retained usage")
+	otherTemplate := labXrayTemplate(t, west)
+	otherEntry := west.direct(accounts[1].user(t, c))
+	checkLabServerReset(t, s, &c, east)
+	west.reload(t)
+	if !reflect.DeepEqual(otherTemplate, labXrayTemplate(t, west)) || west.direct(accounts[1].user(t, c)).UUID != otherEntry.UUID {
+		t.Fatal("reset altered a separate server's settings or credentials")
+	}
+	checkLabListeners(t, []*labPanel{west})
+}
+
+// Called only at the end of a disposable, isolated panel lab.
+func checkLabServerReset(t *testing.T, s *server, c *config, target *labPanel) {
+	t.Helper()
+	m := target.machine
+	watchID := strconv.Itoa(target.row.ID)
+	spares := jsonObj{"auto": false, "spares": []string{"spare.example.org:443"}}
+	if err := target.api.Do(t.Context(), "POST", "/realityWatch/save/"+watchID, spares, nil); err != nil {
+		t.Fatal("could not seed REALITY spare", err)
+	}
+	var sources struct{ Version string }
+	labManage(t, s, c, "outboundSourceList", jsonObj{"machineId": m.ID}, &sources)
+	input := sourceInput{Remark: "disabled reset fixture", URL: "https://198.51.100.42/disabled", TagPrefix: "reset-", UpdateInterval: 600}
+	labManage(t, s, c, "outboundSourceSave", jsonObj{"machineId": m.ID, "version": sources.Version, "input": input}, nil)
+	body, _ := json.Marshal(jsonObj{"id": m.ID})
+	data, err := s.manage(t.Context(), c, "machineResetPreview", body)
+	if err != nil {
+		t.Fatal("reset preview:", err)
+	}
+	info := data.(jsonObj)
+	if info["inbounds"] != 1 || info["sources"] != 1 || info["users"] != len(c.Users) {
+		t.Fatal("reset preview miscounted affected records")
+	}
+	before := make(map[string]string)
+	for _, u := range c.Users {
+		before[u.ID] = u.Key
+	}
+	body, _ = json.Marshal(jsonObj{"id": m.ID, "confirmName": m.Name, "version": info["version"]})
+	if _, err = s.manage(t.Context(), c, "machineReset", body); err != nil {
+		t.Fatal("reset:", err)
+	}
+	*c = recoveryConfig(t, s)
+	if c.hasPending() || len(c.Users) != len(before) {
+		t.Fatal("server reset not finalized")
+	}
+	for _, u := range c.Users {
+		if u.Key != before[u.ID] {
+			t.Fatal("lost original subscription")
+		}
+		for _, b := range u.Panels {
+			if b.MachineID == m.ID {
+				t.Fatal("stale grant")
+			}
+		}
+	}
+	var clean struct{ Inbounds, Outbounds, Routes, Balancers, Sources, Users, Links, Profiles int }
+	labManage(t, s, c, "machineResetPreview", jsonObj{"id": m.ID}, &clean)
+	if !reflect.ValueOf(clean).IsZero() {
+		t.Fatal("reset left custom configuration", clean)
+	}
+	var watch struct {
+		Auto   bool
+		Spares []string
+	}
+	if err := target.api.Do(t.Context(), "GET", "/realityWatch/status/"+watchID, nil, &watch); err != nil || watch.Auto || len(watch.Spares) != 0 {
+		t.Fatal("reset left a separate REALITY watch configuration")
+	}
+	if st, err := check(t.Context(), target.api, m); err != nil || st.Xray.State != "running" {
+		t.Fatal("reset affected panel access or Xray")
+	}
+	t.Log("verified single-server reset, default Xray template, removal of sources, grants and local inbounds, original subscriptions and panel access")
 }

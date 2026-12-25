@@ -33,7 +33,7 @@ export function size(n){
  while(n>=1024 && unit<5){unit++; n/=1024}
  return `${Number(n.toFixed(2))} ${['B','KiB','MiB','GiB','TiB','PiB'][unit]}`
 }
-export const state={machines:[],inbounds:[],users:[],profiles:[],invites:[]}
+export const state={machines:[],inbounds:[],users:[],profiles:[],invites:[],rotationBatch:'',rotationPending:[]}
 // Panel-local inbound numbers can repeat on every server.
 export const inboundKey=({machineId,id})=>machineId+':'+id
 export const hasGrant=(user,machineId)=>user.grants.some(g=>g.machineId===machineId)
@@ -54,24 +54,68 @@ export async function api(action,obj={}){
  const res=await fetch('/api/'+action,{method:'POST',headers:{'Content-Type':'application/json','X-SAS':'1'},body:JSON.stringify(obj),redirect:'error'})
  const body=await res.json()
  if(res.status===401 && !['login','setup','auth'].includes(action))expired()
- if(!res.ok)throw new Error(body.error||'请求失败')
+ if(!res.ok)throw Object.assign(new Error(body.error||'请求失败'),{pending:body.pending===true,status:res.status})
  return body
 }
-let stamp=0
+let stamp=0,syncTimer
 export function clearState(){
  stamp++
+ clearTimeout(syncTimer)
  dialog.close()
  dialog.replaceChildren()
- Object.assign(state,{machines:[],users:[],inbounds:[],profiles:[],invites:[],publicURL:'',portalURL:'',adminUsername:'',linksPending:false})
+ Object.assign(state,{machines:[],users:[],inbounds:[],profiles:[],invites:[],publicURL:'',portalURL:'',adminUsername:'',linksPending:false,syncPending:false,syncError:'',rotationBatch:'',rotationPending:[]})
 }
-export async function refresh(){
+const editing=()=>dialog.open || document.querySelector('#links [data-op="save"]:enabled')
+// Poll only local task state while a saved operation is outstanding. Never
+// replace an open editor or discard unsaved link names or ordering.
+function watchSync(id){
+ clearTimeout(syncTimer)
+ if(!state.syncPending && !state.rotationBatch)return
+ syncTimer=setTimeout(async()=>{
+  if(id!==stamp)return
+  try{
+   if(!editing() && !document.hidden){
+    const done=state.rotationBatch
+     ? (await api('inboundRotateCheck',{batch:state.rotationBatch,items:[]})).done
+     : !await api('syncStatus')
+    if(done && id===stamp && !editing()){
+     await refresh(true)
+     return
+    }
+   }
+  }catch(e){
+   if(e.status===400 && state.rotationBatch && id===stamp && !editing()){
+    await refresh(true).catch(()=>{})
+    return
+   }
+  }
+  if(id===stamp)watchSync(id)
+ },5000)
+}
+export async function refresh(background=false){
  const id=++stamp
- const data=await api('state')
- if(id!==stamp)return
- Object.assign(state,data)
- for(const u of state.users)if(u.link)u.link=new URL(u.link,location.origin).href
- render()
+ try{
+  const data=await api('state')
+  if(id!==stamp || (background && editing()))return
+  Object.assign(state,{rotationBatch:'',rotationPending:[]},data)
+  for(const u of state.users)if(u.link)u.link=new URL(u.link,location.origin).href
+  render()
+ }finally{
+  if(id===stamp)watchSync(id)
+ }
 }
+// Reflect an accepted rotation without waiting for another full panel scan.
+export function showRotation(batch,pending){
+ if(state.rotationBatch===batch && state.rotationPending?.join()===pending.join())return
+ state.rotationBatch=batch
+ state.rotationPending=pending
+ if(location.hash==='#inbounds')render()
+ watchSync(++stamp)
+}
+on('syncNow',async()=>{
+ try{await api('syncNow');toast('同步已完成')}
+ finally{if(!editing())await refresh(true)}
+})
 let tick
 export function toast(message){
  const el=document.querySelector('#toast')
@@ -112,10 +156,15 @@ export function modal({title,body,submit,onSubmit,wide=false,afterSave=refresh})
    if(!dialog.open)toast(typeof result==='string'?result:'操作已完成')
    await afterSave()
   }catch(e){
+   if(e.pending){
+    if(dialog.contains(form))dialog.close()
+    toast(e.message)
+    await refresh().catch(()=>{})
+    return
+   }
    msg.textContent=e.message
    msg.hidden=false
    if(!dialog.contains(form))toast(e.message)
-   if(e.message.includes('重试'))await afterSave().catch(()=>{})
   }finally{
    form.removeAttribute('aria-busy')
    go.disabled=false

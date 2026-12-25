@@ -1,6 +1,9 @@
 package main
 
 import (
+	"crypto/mlkem"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -50,6 +53,24 @@ func TestPreview(t *testing.T) {
 
 type previewRow = map[string]any
 
+func previewVlessAuth() previewRow {
+	key, err := mlkem.GenerateKey768()
+	if err != nil {
+		panic(err)
+	}
+	return previewRow{
+		"id":         "mlkem768_random",
+		"decryption": "mlkem768x25519plus.random.600s." + base64.RawURLEncoding.EncodeToString(key.Bytes()),
+		"encryption": "mlkem768x25519plus.random.0rtt." + base64.RawURLEncoding.EncodeToString(key.EncapsulationKey().Bytes()),
+	}
+}
+
+func previewKey(size int) string {
+	b := make([]byte, size)
+	rand.Read(b)
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
 func previewPanels() http.Handler {
 	type host struct {
 		guid     string
@@ -70,11 +91,10 @@ func previewPanels() http.Handler {
 			"shareAddrStrategy": "custom", "shareAddr": fmt.Sprintf("server%d.example.com", i+1),
 			"streamSettings": previewRow{"network": "tcp", "security": "reality", "realitySettings": previewRow{"target": "www.example.org:443", "serverNames": []string{"www.example.org"}, "settings": previewRow{"fingerprint": "edge"}}}}
 		if i == 0 {
-			// Exercise the editor with a long, non-functional sample key.
+			auth := previewVlessAuth()
 			h.inbounds[1]["settings"] = previewRow{
 				"clients": []any{}, "testseed": []int{900, 500, 900, 256},
-				"decryption": "mlkem768x25519plus.random.600s.preview-only",
-				"encryption": "mlkem768x25519plus.random.0rtt." + strings.Repeat("preview-only-", 75),
+				"decryption": auth["decryption"], "encryption": auth["encryption"],
 			}
 		}
 		hosts[string(rune('a'+i))] = h
@@ -123,7 +143,7 @@ func previewPanels() http.Handler {
 		w.Header().Set("Content-Type", "application/json")
 		reply := func(obj any) { respond(w, 200, previewRow{"success": true, "msg": "", "obj": obj}) }
 		if strings.HasPrefix(path, "clients/") {
-			h.clients.request(w, r, path, req, reply)
+			h.clients.request(w, r, path, req, h.inbounds, reply)
 			return
 		}
 		last := strings.LastIndexByte(path, '/') + 1
@@ -141,23 +161,20 @@ func previewPanels() http.Handler {
 		case "server/status":
 			result = previewRow{"panelGuid": h.guid, "panelVersion": "v3.12.0", "cpu": 2.6, "xray": previewRow{"state": "running", "version": "26.11.9"}}
 		case "server/getNewX25519Cert":
-			result = previewRow{"publicKey": "test-" + random(16), "privateKey": "test-" + random(16)}
+			result = previewRow{"publicKey": previewKey(32), "privateKey": "test-" + random(16)}
 		case "server/getNewmldsa65":
-			result = previewRow{"seed": "mock-" + random(16), "verify": "mock-" + random(16)}
+			result = previewRow{"seed": "mock-" + random(16), "verify": previewKey(1952)}
 		case "server/getNewVlessEnc":
-			result = previewRow{"auths": []any{previewRow{"id": "mlkem768_random", "decryption": "mlkem768x25519plus.random.600s." + random(16), "encryption": "mlkem768x25519plus.random.0rtt." + random(16)}}}
+			result = previewRow{"auths": []any{previewVlessAuth()}}
 		case "realityWatch/status":
 			result = previewRow{"auto": false, "spares": []string{}}
 		case "inbounds/list", "inbounds/get", "inbounds/add", "inbounds/update", "inbounds/del", "inbounds/setEnable":
-			visible := rows(h.inbounds)
 			switch path {
 			case "inbounds/list":
-				result = h.clients.withGrants(visible)
+				result = h.clients.withGrants(rows(h.inbounds))
 			case "inbounds/get":
-				for _, row := range visible {
-					if row["id"] == id {
-						result = row
-					}
+				if row := h.inbounds[id]; row != nil {
+					result = h.clients.withGrants([]previewRow{row})[0]
 				}
 			case "inbounds/del":
 				delete(h.inbounds, id)

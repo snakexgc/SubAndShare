@@ -3,7 +3,6 @@ package main
 import (
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -72,7 +71,7 @@ func TestRotateGroup(t *testing.T) {
 	before := versions()
 	offline.Store(true)
 	v := run("inboundRotate", before)
-	if v[0].Status != "ok" || v[1].Status != "failed" || v[2].Status != "ok" || writes.Load() != 2 {
+	if v[0].Status != "ok" || v[1].Status != "pending" || v[2].Status != "ok" || writes.Load() != 2 {
 		t.Fatalf("partial rotation: %+v", v)
 	}
 	mid := versions()
@@ -84,8 +83,14 @@ func TestRotateGroup(t *testing.T) {
 		t.Fatal("offline verification must keep the expected version without offering another write")
 	}
 	offline.Store(false)
-	v = run("inboundRotate", before)
-	if v[0].Status != "skipped" || v[1].Status != "ok" || v[2].Status != "skipped" || writes.Load() != 3 {
+	s = newServer(s.vault)
+	s.reconcile(ctx)
+	c = recoveryConfig(t, s)
+	if c.hasPending() || writes.Load() != 3 {
+		t.Fatal("background recovery did not finish only the offline panel")
+	}
+	run("inboundRotate", before)
+	if writes.Load() != 3 {
 		t.Fatal("stale replay overwrote new keys")
 	}
 	after := versions()
@@ -122,14 +127,5 @@ func TestRotateGroup(t *testing.T) {
 	check := run("inboundRotateCheck", []rotationItem{{"a", 1, result.Expected}})[0]
 	if check.Status != "pending" || writes.Load() != 4 {
 		t.Fatal("unknown result incorrectly retried")
-	}
-	if s.keyEpoch.Load()%2 != 0 {
-		t.Fatal("subscription reads still paused")
-	}
-	s.keyEpoch.Add(1)
-	rec := httptest.NewRecorder()
-	s.handler().ServeHTTP(rec, httptest.NewRequest("GET", "/login?"+strings.Repeat("e", 48), nil))
-	if rec.Code != 503 || rec.Header().Get("Retry-After") == "" {
-		t.Fatal("subscriptions must pause while rotating")
 	}
 }

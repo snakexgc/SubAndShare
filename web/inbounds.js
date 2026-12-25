@@ -1,4 +1,4 @@
-import { api, state, inboundKey, esc, icon, toast, modal, confirmAction, size, on, refresh } from './ui.js'
+import { api, state, inboundKey, esc, icon, toast, modal, confirmAction, size, on, refresh, showRotation } from './ui.js'
 import { serverFolders } from './server-folders.js'
 import { viewInbound, configPanels, bindAdvanced } from './inbound-view.js'
 
@@ -85,7 +85,7 @@ function table(groups) {
 export function renderInbounds() {
   const machines = state.machines
   const unavailable = machines.filter(m => m.error || m.inboundError)
-  const warning = unavailable.length ? `<div class="notice warn">本地入站读取失败 · ${unavailable.map(m => esc(m.name)).join('、')}。请检查服务器连接和权限后刷新。</div>` : ''
+  const warning = unavailable.length ? `<div class="notice warn">本地入站读取失败 · ${unavailable.map(m => esc(m.name)).join('、')}。${state.rotationBatch ? '恢复连接后，后台会自动继续轮换。' : '请检查服务器连接和权限后刷新。'}</div>` : ''
   if (!machines.length) {
     return `<section class="card"><div class="empty">${icon('server')}
       <h3>暂无服务器</h3><p class="muted">添加服务器后，系统会自动读取已有入站。</p>
@@ -197,7 +197,7 @@ function realityForm(preferred, record, values = {}) {
         filters = { q: '', server: '', status: '' }
         folders.expand(machineId)
       }
-      return edit ? '入站已更新' : '入站已创建，可在订阅用户中分配'
+      return edit ? '入站已更新，关联链路已同步' : '入站已创建'
     }
   })
   if (edit) {
@@ -250,84 +250,150 @@ function changeInbound(button, remove) {
 on('ib-toggle', button => changeInbound(button, false))
 on('ib-delete', button => changeInbound(button, true))
 
-// Include eligible inbounds across servers, even disabled and filtered-out rows.
-// Keep the confirmed revisions so retries cannot rotate a successful row twice.
-on('ib-rotate', async () => {
-  await refresh()
-  const rows = state.inbounds.filter(r => r.rotation)
-  if (!rows.length) return toast('没有可以轮换的 VLESS · RAW · REALITY 入站')
-  const servers = new Set(rows.map(r => r.machineId))
-  const unavailable = state.machines.filter(m => m.error || m.inboundError)
-  const excluded = state.inbounds.length - rows.length
-  const disabled = rows.filter(r => !r.enable).length
-  const results = new Map()
-  const list = () => rows.map(r => {
-    const key = inboundKey(r)
-    const result = results.get(key)
-    const label = { ok:'已轮换', failed:'未写入', pending:'待核对', skipped:'已跳过' }
-    const style = { ok:'green', failed:'failed', pending:'amber', skipped:'' }
-    const name = result?.status === 'ok' ? state.inbounds.find(v=>inboundKey(v)===key)?.remark || title(r) : title(r)
-    const detail = result ? result.message :
-      [r.enable ? '' : '已停用', r.autoRemark ? '轮换备注' : '保留备注', r.rotateMLKEM ? 'ML-KEM-768' : '保留无加密设置'].filter(Boolean).join(' · ')
-    return `<div><div><strong>${esc(name)}</strong>
-      <div class="hint">${esc(machineName(r))} · ${r.port} · ${esc(detail)}</div></div>
-      <span class="tag ${result ? style[result.status] : 'blue'}">${result ? label[result.status] : '待轮换'}</span></div>`
+const unreadable = m => m.online === false || m.error || m.inboundError
+const rotating = () => !!(state.rotationBatch || state.rotationPending?.length)
+
+export function rotationAction() {
+  const enabled = rotating() || state.inbounds.some(r => r.rotation) || state.machines.some(unreadable)
+  return `<button data-action="ib-rotate" ${enabled ? '' : 'disabled'}>${icon('refresh')}${rotating() ? '查看轮换进度' : '快速轮换'}</button>`
+}
+
+function rotationMode(row) {
+  const mode = row.rotationMode || (row.rotateMLKEM ? 'mlkem768_random' : '')
+  if (mode === 'none') return 'VLESS 保持无加密'
+  const name = mode.replace(/^mlkem768/, 'ML-KEM-768').replace(/^x25519/, 'X25519').replaceAll('_', ' · ')
+  return name ? '保留 ' + name : '保留原加密模式'
+}
+
+function rotationList(rows, results, phase) {
+  const labels = { ok:'已轮换', pending:phase === 'done' ? '未核对' : '待处理', skipped:phase === 'preview' ? '将跳过' : '已跳过' }
+  const colors = { ok:'green', pending:'amber', skipped:'' }
+  return [...rows.values()].map(r => {
+    const result = results.get(inboundKey(r))
+    const status = result?.status || (r.rotation ? 'pending' : 'skipped')
+    const detail = result ? result.message : (!r.rotation ? '不支持快速轮换' :
+      [r.enable ? '' : '已停用', r.autoRemark ? '轮换备注' : '保留备注', rotationMode(r)].filter(Boolean).join(' · '))
+    return `<div><div><strong>${esc(title(r))}</strong>
+      <div class="hint">${esc([machineName(r), r.port, detail].filter(Boolean).join(' · '))}</div></div>
+      <span class="tag ${colors[status] || ''}">${labels[status] || '待核对'}</span></div>`
   }).join('')
-  const byStatus = status => rows.filter(r => results.get(inboundKey(r))?.status === status)
-  let action = 'start'
-  const f = modal({
-    title:'快速轮换', wide:true, submit:'确认轮换',
-    body:`<p class="rotation-lead">将轮换 <strong>${servers.size} 台服务器</strong>上的 <strong>${rows.length} 个入站</strong>${disabled ? '，含 '+disabled+' 个已停用入站' : ''}。列表筛选不影响范围。${excluded ? '另有 '+excluded+' 个不匹配的入站会跳过。' : ''}</p>
-      ${unavailable.length ? `<p class="notice warn">无法读取以下服务器，本次将跳过 ${unavailable.map(m=>esc(m.name)).join('、')}。</p>` : ''}
-      <div class="rotation-list">${list()}</div>
-      <p class="hint">各入站分别更新加解密密钥、REALITY 密钥、ML-DSA-65、Short IDs 和 SpiderX。自动格式的备注也会更新。同时为所有用户更换入口和中转账号的 UUID 与 SubID。分享地址、端口、目标、SNI 和用户额度保持不变。</p>
-      <div class="notice warn rotation-note">轮换期间暂停订阅更新。旧节点配置将失效，连接可能中断。请通知用户轮换后刷新原订阅。</div>`,
-    async onSubmit(form) {
-      if (action === 'done') { form.closest('dialog').close(); return false }
-      const check = action === 'check'
-      const selected = action === 'start' ? rows : byStatus(check ? 'pending' : 'failed')
-      if (!selected.length) return false
-      const items = selected.map(r => ({
-        ...reference(r), version: check ? results.get(inboundKey(r)).expected : r.rotation
-      }))
-      more.disabled = true
-      go.textContent = check ? '核对中…' : '轮换并核对中…'
-      try {
-        const data = await api(check ? 'inboundRotateCheck' : 'inboundRotate', { items, retry:action==='retry' })
-        for (const item of data.results) results.set(inboundKey(item),item)
-        action = 'done'
-        await refresh().catch(()=>toast('列表暂时无法刷新，请稍后重试'))
-        if (!form.isConnected) return false
-        const ok = byStatus('ok').length
-        const pending = byStatus('pending').length
-        const failed = byStatus('failed').length
-        const skipped = byStatus('skipped').length
-        form.querySelector('h2').textContent = ok === rows.length ? '轮换完成' : '轮换结果'
-        form.querySelector('.fields').innerHTML = `<p class="rotation-lead" role="status">
-          <strong>已轮换 ${ok} / ${rows.length}</strong>${pending ? ' · 待核对 '+pending : ''}${failed ? ' · 未写入 '+failed : ''}${skipped ? ' · 跳过 '+skipped : ''}</p>
-          <div class="rotation-list">${list()}</div>
-          ${data.usersPending ? '<p class="notice warn">用户凭据同步待完成，请在「链路规则」重新同步。</p>' : ''}
-          ${pending ? '<p class="hint">重新核对只会读取配置，不会再次生成密钥。</p>' : ''}
-          ${ok || pending ? '<p class="notice rotation-note">请通知用户刷新原订阅，获取新的节点配置。</p>' : ''}`
-        action = pending ? 'check' : failed ? 'retry' : 'done'
-        cancel.hidden = action === 'done'
-        cancel.textContent = '关闭'
-        more.hidden = !(pending && failed)
-        go.dataset.next = pending ? '重新核对' : failed ? '仅重试失败项' : '完成'
-      } finally {
-        more.disabled = false
-      }
-      return false
-    }
+}
+
+// A batch owns a single write. Progress checks can discover additional
+// inbounds as previously unavailable machines reconnect.
+on('ib-rotate', async () => {
+  if (!state.rotationBatch) await refresh()
+  const resume = !!state.rotationBatch
+  if (!resume && rotating()) return toast('正在核对已有轮换任务，请稍后刷新进度')
+  const rows = new Map(state.inbounds.map(r => [inboundKey(r), r]))
+  const eligible = state.inbounds.filter(r => r.rotation)
+  const items = eligible.map(r => ({...reference(r), version:r.rotation}))
+  const offline = state.machines.filter(unreadable).map(m => m.id)
+  if (!resume && !items.length && !offline.length) return toast('没有支持快速轮换的本地入站')
+  const requested = state.rotationBatch || Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2,'0')).join('')
+  let batch = requested
+  const version = state.rotationVersion
+  const results = new Map()
+  const names = ids => ids.map(machineId => esc(machineName({machineId}))).join('、')
+  const empty = state.machines.filter(m => !unreadable(m) && !state.inbounds.some(r => r.machineId === m.id)).map(m => m.id)
+  const coverage = () => empty.length ? `<p class="hint">${names(empty)} 没有本地入站。</p>` : ''
+  const disabled = eligible.filter(r => !r.enable).length
+  const excluded = rows.size - eligible.length
+  const preview = `<p class="rotation-lead">已读取 <strong>${eligible.length} 个可轮换入站</strong>${disabled ? '，含 '+disabled+' 个已停用入站' : ''}。轮换范围包含所有服务器，不受列表筛选影响。${excluded ? '另有 '+excluded+' 个入站不支持轮换，将跳过。' : ''}</p>
+    ${offline.length ? `<p class="notice warn">${names(offline)} 暂时离线或无法读取入站。恢复连接后，系统会自动轮换这些服务器上支持的入站，跳过不支持的入站。</p>` : ''}
+    ${coverage()}
+    <div class="rotation-list">${rotationList(rows, results, 'preview')}</div>
+    <p class="hint">保留各入站的 VLESS 加密模式，更新对应密钥及 REALITY 参数。所有用户的入口和中转账号都会更换 UUID 和 SubID，原订阅地址和用户额度保持不变。</p>
+    <div class="notice warn rotation-note">旧节点配置将失效，连接可能中断。轮换期间仅临时隐藏尚未就绪的链路，用户可随时刷新原订阅获取已就绪的节点。</div>`
+  const form = modal({
+    title:resume ? '轮换进度' : '快速轮换', wide:true, submit:resume ? '刷新进度' : '确认轮换',
+    body:resume ? '<p role="status">正在读取轮换进度…</p>' : preview
   })
-  const footer = f.querySelector('footer')
-  footer.classList.add('rotation-actions')
-  const cancel = footer.querySelector('[data-action=dismiss]')
-  const go = footer.querySelector('[type=submit]')
-  const more = document.createElement('button')
-  more.type = 'button'
-  more.hidden = true
-  more.textContent = '仅重试失败项'
-  more.onclick = () => { action = 'retry'; f.requestSubmit() }
-  footer.insertBefore(more,go)
+  const dialog = form.closest('dialog')
+  const fields = form.querySelector('.fields')
+  const go = form.querySelector('[type=submit]')
+  const close = form.querySelector('footer [data-action=dismiss]')
+  const error = form.querySelector('[role=alert]')
+  let submitted = resume, finished = false, timer
+  const visible = () => form.isConnected && dialog.open
+  function report(data) {
+    // Another administrator may have started a rotation after our preview.
+    if (data.batch) batch = data.batch
+    for (const result of data.results || []) {
+      const key = inboundKey(result)
+      if (!rows.has(key)) rows.set(key, reference(result))
+      results.set(key, result)
+    }
+    const pending = data.pendingMachines || []
+    let ok = 0, skipped = 0
+    for (const [key, r] of rows) {
+      const result = results.get(key)
+      if (result?.status === 'ok') ok++
+      else if (result?.status === 'skipped' || (!r.rotation && !result)) skipped++
+    }
+    const unknown = rows.size - ok - skipped
+    const covered = new Set([...results.values()].map(r => r.machineId))
+    const uncovered = offline.filter(id => !pending.includes(id) && !covered.has(id))
+    finished = data.done === true && !pending.length && !data.usersPending
+    const all = finished && ok > 0 && ok === rows.size && !uncovered.length && !empty.length && !data.warning && batch === requested
+    form.querySelector('h2').textContent = !finished ? '轮换进度' : all ? '轮换完成' : '轮换结果'
+    const top = fields.querySelector('.rotation-list')?.scrollTop || 0
+    fields.innerHTML = `<p class="rotation-lead" role="status">
+      <strong>已轮换 ${ok} 个入站</strong>${unknown ? ' · '+(finished ? '未核对' : '待处理')+' '+unknown : ''}${skipped ? ' · 已跳过 '+skipped : ''}</p>
+      ${batch !== requested ? '<p class="notice warn">已有轮换任务在执行，以下显示该任务的进度。本次没有新建任务。</p>' : ''}
+      ${pending.length ? `<p class="notice warn">等待处理的服务器有 ${names(pending)}。离线服务器恢复连接后会自动继续。</p>` : ''}
+      ${uncovered.length ? `<p class="notice warn">${names(uncovered)} 尚未返回入站轮换结果。</p>` : ''}
+      ${coverage()}
+      ${data.warning ? `<p class="notice warn">${esc(data.warning)}</p>` : ''}
+      <div class="rotation-list">${rotationList(rows, results, finished ? 'done' : 'pending')}</div>
+      ${finished ? (ok ? '<p class="notice rotation-note">请通知用户刷新原订阅，获取新的节点配置。</p>' : '') :
+        `<p class="notice rotation-note">${data.usersPending ? '正在同步用户和中转凭据。' : ''}用户可刷新原订阅获取已就绪的节点，其他链路将在就绪后显示。关闭窗口后，后台仍会自动处理。</p>`}`
+    close.hidden = finished
+    fields.querySelector('.rotation-list').scrollTop = top
+    if (!state.rotationBatch || state.rotationBatch === batch || state.rotationBatch === requested) {
+      showRotation(finished ? '' : batch, pending)
+    }
+  }
+  // Keep dismissal available while the server is working. A lost response
+  // must never turn the next click into another rotation.
+  async function run() {
+    if (go.disabled || !visible()) return
+    clearTimeout(timer)
+    if (finished) return dialog.close()
+    const start = !submitted
+    submitted = true
+    close.textContent = '关闭'
+    go.disabled = true
+    go.textContent = start ? '正在提交…' : '正在刷新…'
+    error.hidden = true
+    if (start) {
+      fields.innerHTML = '<p role="status">正在提交轮换任务，可以关闭此窗口。</p>'
+      showRotation(batch, offline)
+    }
+    try {
+      const data = await (start ? api('inboundRotate', {items, offline, batch, version}) : api('inboundRotateCheck', {batch, items:[]}))
+      if (visible()) report(data)
+    } catch (e) {
+      if (!visible()) return
+      if (e.status >= 400 && e.status < 500 && !e.pending) {
+        finished = true
+        close.hidden = true
+        fields.innerHTML = '<p role="status">关闭后将重新读取任务状态。</p>'
+      } else if (start) {
+        fields.innerHTML = '<p role="status">提交结果尚未确认。刷新进度只会读取本次任务的状态。</p>'
+      }
+      error.textContent = e.message
+      error.hidden = false
+    } finally {
+      go.disabled = false
+      go.textContent = finished ? '关闭' : '刷新进度'
+      if (!finished && visible()) timer = setTimeout(run, 6000)
+    }
+  }
+  form.onsubmit = event => { event.preventDefault(); run() }
+  dialog.addEventListener('close', () => {
+    clearTimeout(timer)
+    if (submitted && state.machines.length) refresh(true).catch(()=>{})
+  }, {once:true})
+  if (resume) run()
 })

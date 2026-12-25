@@ -14,19 +14,21 @@ import (
 
 // Match 3x-ui's JSON string inside obj and its form-encoded update API.
 type templatePanel struct {
-	s                                     *snapshot
-	reads, writes                         int
-	ignoreUpdate, failReadback, failApply bool
-	reset                                 string
-	probes                                []url.Values
-	emptyProbeResult                      bool
+	s                       *snapshot
+	reads, writes           int
+	ignoreUpdate, failApply bool
+	failReadback            int
+	reset                   string
+	probes                  []url.Values
+	emptyProbeResult        bool
 }
 
 func (p *templatePanel) Do(_ context.Context, method, path string, body, out any) error {
 	switch method + " " + path {
 	case "POST /xray/":
 		p.reads++
-		if p.failReadback && p.writes > 0 {
+		if p.failReadback > 0 && p.writes > 0 {
+			p.failReadback--
 			return errors.New("disconnected")
 		}
 		raw, err := json.Marshal(p.s)
@@ -163,15 +165,18 @@ func TestStaleRequestsNeverWrite(t *testing.T) {
 
 func TestSaveReadback(t *testing.T) {
 	for _, tc := range []struct {
-		name                                  string
-		ignoreUpdate, failReadback, failApply bool
-		want                                  string
+		name         string
+		ignoreUpdate bool
+		failReadback int
+		failApply    bool
+		want         string
 	}{
-		{"saved", false, false, false, ""},
-		{"not saved", true, false, false, "不一致"},
-		{"rejected", true, false, true, "未按预期"},
-		{"readback unavailable", false, true, false, "无法核对"},
-		{"saved but not applied", false, false, true, "模板已写入"},
+		{"saved", false, 0, false, ""},
+		{"not saved", true, 0, false, "不一致"},
+		{"rejected", true, 0, true, "未按预期"},
+		{"readback transient", false, 1, false, ""},
+		{"readback unavailable", false, 2, false, "无法核对"},
+		{"saved but not applied", false, 0, true, "模板已写入"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := &templatePanel{s: fixtureTemplate(), ignoreUpdate: tc.ignoreUpdate, failReadback: tc.failReadback, failApply: tc.failApply}
@@ -185,8 +190,8 @@ func TestSaveReadback(t *testing.T) {
 			if (tc.want == "" && err != nil) || (tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want))) {
 				t.Fatalf("unexpected save status: %v", err)
 			}
-			if p.reads != 2 || p.writes != 1 {
-				t.Fatal("an update must be followed by a read, never a blind retry")
+			if p.reads != 2+min(tc.failReadback, 1) || p.writes != 1 {
+				t.Fatal("only an interrupted verification read may be retried")
 			}
 			if !tc.ignoreUpdate {
 				want := fixtureTemplate()

@@ -58,6 +58,16 @@ type LinkRule struct {
 // SyncLinks replaces the entire managed subset of one server in one update.
 // An empty plan removes the managed rules and outbounds only.
 func SyncLinks(ctx context.Context, p API, rules []LinkRule) error {
+	return syncLinks(ctx, p, rules, false)
+}
+
+// Applying an inbound edit must also reconcile the running core when the
+// inbound tag and the routing template happen to be unchanged.
+func ApplyLinks(ctx context.Context, p API, rules []LinkRule) error {
+	return syncLinks(ctx, p, rules, true)
+}
+
+func syncLinks(ctx context.Context, p API, rules []LinkRule, force bool) error {
 	s, err := read(ctx, p)
 	if err != nil {
 		return err
@@ -70,7 +80,7 @@ func SyncLinks(ctx context.Context, p API, rules []LinkRule) error {
 		return err
 	}
 	after, err := json.Marshal(s.Template)
-	if err != nil || bytes.Equal(before, after) {
+	if err != nil || !force && bytes.Equal(before, after) {
 		return err
 	}
 	return s.commitConfig(ctx, p, "链路规则")

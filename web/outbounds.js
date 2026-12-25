@@ -1,4 +1,4 @@
-import {api, state, on, modal, toast, esc, icon, size, confirmAction} from './ui.js'
+import {api, state, on, modal, toast, esc, icon, size, confirmAction, refresh} from './ui.js'
 import {serverFolders} from './server-folders.js'
 import {renderJSON} from './json-code.js'
 import {openOutboundForm} from './outbound-form.js'
@@ -199,13 +199,19 @@ export function mountOutbounds() {
     g.testing = false
     g.results.clear()
     if (redraw) draw()
+    // Allow one transient read failure after a write without replaying the write.
+    const list = () => api('outboundList', {machineId:g.machine.id})
     try {
-      const data = await api('outboundList', {machineId:g.machine.id})
+      const data = await list().catch(error => {
+        if (!redraw || !root.isConnected || revision !== g.revision) throw error
+        return list()
+      })
       if (revision === g.revision) g.data = data
     } catch (error) {
       if (revision === g.revision) g.error = error.message
     }
     if (root.isConnected && revision === g.revision) draw()
+    return revision !== g.revision || !g.error
   }
 
   function draw() {
@@ -355,7 +361,10 @@ export function mountOutbounds() {
     const b = e.target.closest('button[data-ob]')
     if (!b || b.disabled) return
     b.disabled = true
-    try { await act(b) } catch (err) { if(root.isConnected) toast(err.message) }
+    try { await act(b) } catch (err) {
+      if(root.isConnected) toast(err.message)
+      if(err.pending) await refresh(true).catch(()=>{})
+    }
     finally { if(b.isConnected) b.disabled = false }
   }
   filter()

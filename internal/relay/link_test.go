@@ -1,7 +1,9 @@
 package relay
 
 import (
+	"crypto/ecdh"
 	"crypto/mlkem"
+	"crypto/rand"
 	"encoding/base64"
 	"net/url"
 	"reflect"
@@ -78,6 +80,47 @@ func TestOutboundRaw(t *testing.T) {
 		reality := stream["realitySettings"].(map[string]any)
 		if got["settings"].(map[string]any)["address"] != host || stream["network"] != "tcp" || reality["fingerprint"] != "chrome" {
 			t.Fatal("unexpected address, RAW transport or default fingerprint")
+		}
+	}
+}
+
+func TestOutboundPreserves3xUIEncryption(t *testing.T) {
+	x, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := mlkem.GenerateKey768()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"native", "xorpub", "random"} {
+		for _, key := range [][]byte{x.PublicKey().Bytes(), m.EncapsulationKey().Bytes()} {
+			q := testQuery()
+			enc := "mlkem768x25519plus." + mode + ".0rtt." + base64.RawURLEncoding.EncodeToString(key)
+			q.Set("encryption", enc)
+			q.Set("fp", "edge")
+			out, err := Outbound(testLink("exit.example.com:443", q), testTag)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reality := out["streamSettings"].(map[string]any)["realitySettings"].(map[string]any)
+			if out["settings"].(map[string]any)["encryption"] != enc || reality["fingerprint"] != "edge" {
+				t.Fatal("outbound changed the encryption profile or fingerprint")
+			}
+		}
+	}
+	raw := base64.RawURLEncoding.EncodeToString(x.PublicKey().Bytes())
+	for _, value := range []string{
+		"mlkem768x25519plus.custom.0rtt." + raw,
+		"mlkem768x25519plus.native.600s." + raw,
+		"mlkem768x25519plus.random.0rtt." + raw + ".suffix",
+		"mlkem768x25519plus.xorpub.0rtt." + raw + "=",
+		"mlkem768x25519plus.random.0rtt." + base64.RawURLEncoding.EncodeToString([]byte(strings.Repeat("\xff", mlkem.EncapsulationKeySize768))),
+	} {
+		q := testQuery()
+		q.Set("encryption", value)
+		if out, err := Outbound(testLink("exit.example.com:443", q), testTag); err == nil || out != nil {
+			t.Fatal("accepted an unsupported encryption value")
 		}
 	}
 }

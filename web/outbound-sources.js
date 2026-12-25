@@ -1,4 +1,4 @@
-import {api, esc, icon, modal} from './ui.js'
+import {api, esc, icon, modal, refresh} from './ui.js'
 
 function sourceRow(s, index, all) {
   const name = s.remark || s.host || '订阅源 #' + s.id
@@ -69,10 +69,10 @@ export function openOutboundSources(machine, onChanged) {
       const items = snapshot?.items || []
       content.innerHTML = `<div class="os-tools"><strong>${snapshot ? items.length + ' 个订阅源' : '订阅源列表'}</strong>
         <button type="button" class="link" data-source="reload">${icon('refresh')}刷新列表</button></div>
-        <p class="hint">由 3x-ui 按设定间隔拉取。订阅出站随面板下次重载生效，调整顺序可能改变默认出口。</p>
+        <p class="hint">3x-ui 按设定间隔拉取。修改或刷新后会自动应用出站变更，调整顺序可能改变默认出口。</p>
         ${items.length ? `<ul>${items.map(sourceRow).join('')}</ul>` : snapshot ? '<p class="os-empty muted">此服务器还没有出站订阅源</p>' : ''}`
     } else if (deleting) {
-      content.innerHTML = `<p class="confirm-text">确定从该服务器删除「${esc(source.remark || source.host || '#'+source.id)}」吗？该源的 ${source.count} 个出站将被移除，请先核对路由和负载均衡引用。</p>`
+      content.innerHTML = `<p class="confirm-text">确定从该服务器删除「${esc(source.remark || source.host || '#'+source.id)}」吗？该源的 ${source.count} 个出站将被移除。仍有链路或路由引用时，系统会阻止删除。</p>`
     } else {
       content.innerHTML = editor(source)
       form.elements.url.focus()
@@ -100,7 +100,10 @@ export function openOutboundSources(machine, onChanged) {
     }
   }
   async function reload() {
-    const data = await request('List')
+    const data = await request('List').catch(err => {
+      if (!form.isConnected) throw err
+      return request('List')
+    })
     if (!form.isConnected) return
     snapshot = data
     show('list')
@@ -109,14 +112,19 @@ export function openOutboundSources(machine, onChanged) {
   async function change(action, data) {
     const result = await request(action,data)
     if (!form.isConnected) return
+    if (result.pending) {
+      form.closest('dialog').addEventListener('close', () => refresh(true).catch(()=>{}), {once:true})
+    }
     // Do not leave a submitted creation form open if fetching the updated list fails.
     snapshot = null
     show('list')
     const status = result.warning || '操作已完成'
     message.classList.toggle('warning', !!result.warning)
     message.textContent = status
-    const [, changed] = await Promise.all([reload(),Promise.resolve().then(onChanged).then(()=>true,()=>false)])
-    return changed ? status : status + '，请手动刷新出站列表。'
+    const [, changed] = await Promise.all([reload(), Promise.resolve().then(onChanged).catch(()=>false)])
+    if (changed !== false) return status
+    message.classList.add('warning')
+    return status + ' 暂时无法读取最新出站列表。'
   }
   function draft() {
     const f = form.elements

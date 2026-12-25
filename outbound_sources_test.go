@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -22,6 +23,178 @@ func TestSourceURLs(t *testing.T) {
 	}
 	if sourceHost("https://example.org:443/a+b?token=x&path=2") != "example.org:443" || sourceHost("http://[2606:4700:4700::1111]/") == "" {
 		t.Fatal("public URL rejected")
+	}
+}
+
+func TestSourceTagsRespectOrderAndFilteredEntries(t *testing.T) {
+	sources := []panelSource{
+		{ID: 1, sourceInput: sourceInput{Enabled: true}, OutboundCount: 2},
+		{ID: 2, sourceInput: sourceInput{Enabled: true, Prepend: true}, OutboundCount: 2},
+		{ID: 3, OutboundCount: 4},
+		{ID: 4, sourceInput: sourceInput{Enabled: true}, OutboundCount: 1},
+	}
+	tags := []string{"a", "b", "c", "d", "e"}
+	if got := sourceTags(sources, 1, tags); !slices.Equal(got, tags[2:4]) {
+		t.Fatal("wrong source after prepending", got)
+	}
+	// If a stored entry was dropped, its source is unknown. Check all
+	// possible positions of the affected source, but exclude certain siblings.
+	if got := sourceTags(sources, 1, tags[:4]); !slices.Equal(got, tags[1:4]) {
+		t.Fatal("missed a possibly referenced tag", got)
+	}
+	if got := sourceTags(sources, 3, tags); len(got) != 0 {
+		t.Fatal("disabled source owns active tags", got)
+	}
+}
+
+func TestSourceChangesApplyOnlyNewRuntimeOutbounds(t *testing.T) {
+	const sourceURL = "https://feed.example.org/key"
+	original := sourceInput{URL: sourceURL, Enabled: true, UpdateInterval: 600, TagPrefix: "shared-"}
+	prepend, renamed, metadata, samePrefix := original, original, original, original
+	prepend.Prepend, renamed.TagPrefix, metadata.Remark, samePrefix.TagPrefix = true, "new-", "changed", "shared"
+	alpha := jsonObj{"tag": "shared-a", "protocol": "socks", "settings": jsonObj{"password": "original"}}
+	beta := jsonObj{"tag": "shared-b", "protocol": "socks"}
+	updated := jsonObj{"tag": "shared-a", "protocol": "socks", "settings": jsonObj{"password": "updated"}}
+	current := []jsonObj{alpha, beta}
+	for _, tc := range []struct {
+		name, action, path string
+		input              sourceInput
+		after              []jsonObj
+		protected          string
+		manualRoute        string
+		block, apply, warn bool
+	}{
+		{name: "changed credentials", action: "Refresh", path: "/1/refresh", after: []jsonObj{updated, beta}, protected: "shared-a", apply: true},
+		{name: "same credentials", action: "Refresh", path: "/1/refresh", after: current},
+		{name: "provider dropped a target", action: "Refresh", path: "/1/refresh", after: []jsonObj{beta}, protected: "shared-a", warn: true},
+		{name: "priority", action: "Move", path: "/1/move", after: []jsonObj{beta, alpha}, apply: true},
+		{name: "before manual", action: "Save", path: "/1", input: prepend, after: current, apply: true},
+		{name: "metadata only", action: "Save", path: "/1", input: metadata, after: current},
+		{name: "equivalent prefix", action: "Save", path: "/1", input: samePrefix, protected: "shared-a", after: current},
+		{name: "delete unrelated", action: "Delete", path: "/1/del", protected: "shared-b", after: []jsonObj{beta}, apply: true},
+		{name: "disable", action: "Toggle", path: "/1", after: []jsonObj{beta}, apply: true},
+		{name: "protected disable", action: "Toggle", path: "/1", protected: "shared-a", block: true},
+		{name: "protected rename", action: "Save", path: "/1", input: renamed, protected: "shared-a", block: true},
+		{name: "protected delete", action: "Delete", path: "/1/del", protected: "shared-a", block: true},
+		{name: "referenced by a panel route", action: "Delete", path: "/1/del", manualRoute: "shared-a", block: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var writes, applies atomic.Int32
+			preview := previewPanels()
+			sources := []panelSource{
+				{ID: 1, sourceInput: original, OutboundCount: 1},
+				{ID: 2, sourceInput: original, OutboundCount: 1},
+			}
+			s, c, ids := setupPanels(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				path, ok := strings.CutPrefix(r.URL.Path, "/a/panel/api/xray/")
+				if !ok {
+					preview.ServeHTTP(w, r)
+					return
+				}
+				reply := func(o any) { respond(w, 200, jsonObj{"success": true, "obj": o}) }
+				switch path {
+				case "outbound-subs":
+					reply(sources)
+				case "outbound-subs" + tc.path:
+					writes.Add(1)
+					reply(nil)
+				case "":
+					active, revision := current, "old"
+					if writes.Load() != 0 {
+						active, revision = tc.after, "new"
+					}
+					template := jsonObj{"revision": revision, "outbounds": []jsonObj{{"tag": "direct", "protocol": "freedom"}}}
+					if tc.manualRoute != "" {
+						template["routing"] = jsonObj{"rules": []jsonObj{{"outboundTag": tc.manualRoute}}}
+					}
+					raw, _ := json.Marshal(jsonObj{"xraySetting": template, "subscriptionOutbounds": active, "outboundTestUrl": "https://example.org/test"})
+					reply(string(raw))
+				case "update":
+					applies.Add(1)
+					cfg := r.PostFormValue("xraySetting")
+					if !strings.Contains(cfg, `"revision":"new"`) || strings.Contains(cfg, "shared-") || r.PostFormValue("outboundTestUrl") != "https://example.org/test" {
+						t.Error("applied a stale template, copied generated credentials or lost test URL")
+					}
+					reply(nil)
+				default:
+					t.Error("unexpected API", path)
+					http.NotFound(w, r)
+				}
+			}))
+			if tc.protected != "" {
+				c.Profiles[0].Edges = []linkEdge{{MachineID: ids[1], ExitID: ids[0], OutboundTag: tc.protected}}
+			}
+			version, _ := sourceList(ids[0], sources)
+			req, _ := json.Marshal(jsonObj{"machineId": ids[0], "version": version, "id": 1, "dir": "down", "input": tc.input})
+			result, err := s.manage(t.Context(), c, "outboundSource"+tc.action, req)
+			info, _ := result.(jsonObj)
+			if (err != nil) != tc.block || (info["warning"] != nil) != tc.warn || (writes.Load() == 0) != tc.block || writes.Load() > 1 || (applies.Load() == 1) != tc.apply || applies.Load() > 1 {
+				t.Fatalf("unexpected result %v error %v writes %d applies %d", result, err, writes.Load(), applies.Load())
+			}
+		})
+	}
+}
+
+func TestLostSourceCreateAndDeferredApply(t *testing.T) {
+	var creates, reads, refreshes, applies atomic.Int32
+	preview := previewPanels()
+	input := sourceInput{URL: "https://example.org/hidden-feed", Enabled: true, UpdateInterval: 600}
+	s, c, ids := setupPanels(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path, ok := strings.CutPrefix(r.URL.Path, "/a/panel/api/xray/")
+		if !ok {
+			preview.ServeHTTP(w, r)
+			return
+		}
+		reply := func(o any) { respond(w, 200, jsonObj{"success": true, "obj": o}) }
+		switch path {
+		case "outbound-subs":
+			if r.Method == "POST" {
+				creates.Add(1)
+				http.Error(w, "lost receipt", 503)
+				return
+			}
+			var rows []panelSource
+			if creates.Load() > 0 {
+				if reads.Add(1) == 1 {
+					http.Error(w, "temporarily unavailable", 503)
+					return
+				}
+				rows = append(rows, panelSource{ID: 42, sourceInput: input})
+			}
+			reply(rows)
+		case "outbound-subs/42/refresh":
+			refreshes.Add(1)
+			reply(nil)
+		case "":
+			var entries []jsonObj
+			if refreshes.Load() > 0 {
+				entries = []jsonObj{{"tag": "sub1-origin", "protocol": "socks"}}
+			}
+			raw, _ := json.Marshal(jsonObj{"xraySetting": jsonObj{"outbounds": []any{}}, "subscriptionOutbounds": entries})
+			reply(string(raw))
+		case "update":
+			if applies.Add(1) <= 2 {
+				http.Error(w, "reload failed", 503)
+				return
+			}
+			reply(nil)
+		default:
+			t.Error("unexpected API", path)
+			http.NotFound(w, r)
+		}
+	}))
+	version, _ := sourceList(ids[0], nil)
+	req, _ := json.Marshal(jsonObj{"machineId": ids[0], "version": version, "input": input})
+	result, err := s.manage(t.Context(), c, "outboundSourceSave", req)
+	info, _ := result.(jsonObj)
+	if err != nil || info["warning"] == nil || !slices.Equal(c.PendingApply, []string{ids[0]}) || applies.Load() != 2 {
+		t.Fatal("failed apply did not queue a retry", err)
+	}
+	s = newServer(s.vault)
+	s.retryPending(t.Context())
+	fresh, err := s.load()
+	if err != nil || len(fresh.PendingApply) != 0 || creates.Load() != 1 || refreshes.Load() != 1 || applies.Load() != 3 {
+		t.Fatal("retry failed to apply or replayed a source write", err)
 	}
 }
 

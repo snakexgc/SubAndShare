@@ -12,8 +12,8 @@ func (s *snapshot) change(action string, r request) error {
 	if IsLink(r.Tag) || hiddenTag(r.Tag) {
 		return errors.New("系统或链路专用出站不能手动修改")
 	}
-	if slices.Contains(r.Protected, r.Tag) && (action == "outboundDelete" || action == "outboundSave" && r.Tag != tag(r.Value)) {
-		return errors.New("请先在链路规则中移除此出站的连线，再删除或更改标签")
+	if action == "outboundDelete" && slices.Contains(r.Protected, r.Tag) {
+		return errors.New("此出站仍有链路使用，无法直接删除")
 	}
 	list := s.list()
 	add := func(o object) {
@@ -48,6 +48,9 @@ func (s *snapshot) change(action string, r request) error {
 		}
 		list[i] = r.Value
 		if next := tag(r.Value); r.Tag != next {
+			if slices.Contains(r.Protected, next) {
+				return errors.New("新标签已被此服务器的其他链路使用")
+			}
 			if _, err := s.references(r.Tag, next); err != nil {
 				return err
 			}
@@ -197,10 +200,6 @@ func (s *snapshot) references(name, replacement string) ([]string, error) {
 		}
 		note(kind)
 		if replacement != "" {
-			if IsLink(str(o["ruleTag"])) {
-				conflict = errors.New("请先在链路规则中移除此出站的连线")
-				return
-			}
 			o[key] = replacement
 		}
 	}

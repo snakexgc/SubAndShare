@@ -3,8 +3,6 @@
 package relay
 
 import (
-	"crypto/mlkem"
-	"encoding/base64"
 	"errors"
 	"net"
 	"net/url"
@@ -12,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+
+	"subandshare/internal/vless"
 )
 
 var (
@@ -37,30 +37,6 @@ func destination(host string) bool {
 		return !ip.IsUnspecified() && !ip.IsMulticast() && !ip.Equal(net.IPv4bcast)
 	}
 	return domain(host)
-}
-
-func keyBytes(value string, size int) []byte {
-	enc := base64.RawURLEncoding.Strict()
-	if len(value) != enc.EncodedLen(size) {
-		return nil
-	}
-	data, err := enc.DecodeString(value)
-	if err != nil || len(data) != size {
-		return nil
-	}
-	return data
-}
-
-func validEncryption(value string) bool {
-	if value == "none" {
-		return true
-	}
-	key, ok := strings.CutPrefix(value, "mlkem768x25519plus.random.0rtt.")
-	if !ok {
-		return false
-	}
-	_, err := mlkem.NewEncapsulationKey768(keyBytes(key, mlkem.EncapsulationKeySize768))
-	return err == nil
 }
 
 // Outbound accepts a single native VLESS + RAW + REALITY URI. Never return
@@ -103,7 +79,7 @@ func Outbound(link, tag string) (map[string]any, error) {
 		(flow != "" && flow != "xtls-rprx-vision") {
 		return nil, errors.New("中转仅支持 VLESS + RAW + REALITY")
 	}
-	if !validEncryption(q.Get("encryption")) {
+	if !vless.ValidEncryption(q.Get("encryption")) {
 		return nil, errors.New("中转入站的 VLESS 加密参数无效")
 	}
 	pbk, pqv, sid, spx := q.Get("pbk"), q.Get("pqv"), q.Get("sid"), q.Get("spx")
@@ -111,7 +87,7 @@ func Outbound(link, tag string) (map[string]any, error) {
 	if fp == "" {
 		fp = "chrome"
 	}
-	if !domain(q.Get("sni")) || !label.MatchString(fp) || keyBytes(pbk, 32) == nil || (pqv != "" && keyBytes(pqv, 1952) == nil) {
+	if !domain(q.Get("sni")) || !label.MatchString(fp) || vless.KeyBytes(pbk, 32) == nil || (pqv != "" && vless.KeyBytes(pqv, 1952) == nil) {
 		return nil, errors.New("中转入站的 REALITY 域名、指纹或公钥无效")
 	}
 	if !shortID.MatchString(sid) {

@@ -20,7 +20,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -34,13 +33,13 @@ var assets embed.FS
 type server struct {
 	*vault
 	// All configuration/remote mutations are serialized. Reads take immutable
-	// snapshots from bbolt; public subscriptions are paused during credential rotation.
+	// snapshots from bbolt and recheck the user's grant and paths before publishing.
 	write      sync.Mutex
 	auth       authStore
 	pool       sync.Mutex
 	clients    map[panel.Config]*panel.Client
+	observed   map[subscription.Record]counter // last verified raw usage, guarded by pool
 	shareSlots chan struct{}
-	keyEpoch   atomic.Uint64
 }
 
 func newServer(v *vault) *server {
@@ -118,7 +117,7 @@ func (s *server) api(w http.ResponseWriter, r *http.Request) {
 	// These calls use a private config snapshot and never write it back.
 	switch action {
 	case "outboundList", "outboundGet", "outboundExport", "outboundTest", "outboundSourceList", "outboundSourcePreview",
-		"linksGet":
+		"linksGet", "syncStatus", "inboundRotateCheck":
 	default:
 		s.write.Lock()
 		defer s.write.Unlock()
@@ -139,6 +138,10 @@ func (s *server) api(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	data, err := s.manage(ctx, &c, action, body)
 	if err != nil {
+		if errors.Is(err, errSaved) {
+			respond(w, 400, jsonObj{"error": err.Error(), "pending": true})
+			return
+		}
 		fail(w, 400, err.Error())
 		return
 	}
@@ -159,12 +162,6 @@ func (s *server) share(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(key) != 48 || strings.Trim(key, "0123456789abcdef") != "" {
 		http.NotFound(w, r)
-		return
-	}
-	epoch := s.keyEpoch.Load()
-	if epoch%2 != 0 {
-		w.Header().Set("Retry-After", "10")
-		http.Error(w, "updating", http.StatusServiceUnavailable)
 		return
 	}
 	select {
@@ -201,13 +198,13 @@ func (s *server) share(w http.ResponseWriter, r *http.Request) {
 		}
 		// A concurrent disable or link rotation invalidates in-flight reads.
 		fresh, err := s.load()
-		if err != nil || !samePanels(c, fresh, u) || epoch != s.keyEpoch.Load() {
+		if err != nil || !samePanels(c, fresh, u) {
 			http.Error(w, "unavailable", 503)
 			return
 		}
 		for _, f := range fresh.Users {
 			if sameGrant(u, f) && (f.Desired.ExpiryTime == 0 || time.Now().UnixMilli() < f.Desired.ExpiryTime) {
-				links = append(links, usageNode(f, view))
+				links = slices.Insert(links, 0, usageNode(view))
 				body := base64.StdEncoding.EncodeToString([]byte(strings.Join(links, "\n")))
 				info := fmt.Sprintf("upload=%d; download=%d; total=%d; expire=%d", view.Up, view.Down, view.Total, view.ExpiryTime/1000)
 				w.Header().Set("Content-Type", "text/plain; charset=utf-8")
@@ -233,9 +230,16 @@ func samePanels(a, b config, u subscriber) bool {
 	if b.syncing(u) || !slices.Equal(a.edgesFor(u), b.edgesFor(u)) {
 		return false
 	}
+	for _, e := range a.edgesFor(u) {
+		if !reflect.DeepEqual(a.pathRotation(u, e), b.pathRotation(u, e)) {
+			return false
+		}
+	}
 	for _, binding := range u.Panels {
 		m, ok := a.machine(binding.MachineID)
 		n, found := b.machine(binding.MachineID)
+		// Usage snapshots change independently of the panel identity and grants.
+		m.Traffic, n.Traffic = nil, nil
 		if !ok || !found || m != n {
 			return false
 		}

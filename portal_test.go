@@ -69,6 +69,71 @@ func memberView(t *testing.T, h http.Handler, cookie *http.Cookie) portalData {
 	return result
 }
 
+func TestPortalPendingRotation(t *testing.T) {
+	f := newMembers(t)
+	h := f.handler
+	checkAPI(t, h, f.manager, "accountRevoke", jsonObj{"id": f.second.ID}, 200)
+	checkAPI(t, h, f.manager, "accountSet", jsonObj{"id": f.second.ID, "forAdmin": true}, 200)
+	sessions := []*http.Cookie{memberLogin(t, h, nil, f.first), f.manager}
+	for i, role := range []string{roleUser, roleAdmin} {
+		t.Run(role, func(t *testing.T) {
+			cookie := sessions[i]
+			before := memberView(t, h, cookie)
+			other := memberView(t, h, sessions[1-i])
+			c, err := f.load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Force a panel identity failure after the new key is persisted.
+			guid := c.Machines[0].GUID
+			c.Machines[0].GUID = "other-panel"
+			if err := f.save(c); err != nil {
+				t.Fatal(err)
+			}
+			rec := checkAPI(t, h, cookie, "member/rotate", jsonObj{}, http.StatusAccepted)
+			var result jsonObj
+			if json.Unmarshal(rec.Body.Bytes(), &result) != nil || len(result) != 1 || result["pending"] != true {
+				t.Fatal("saved rotation must expose only its pending state")
+			}
+			c, err = f.load()
+			if err != nil || c.Users[i].Pending != "轮换" || c.Users[i].LastError == "" {
+				t.Fatal("rotation was not retained")
+			}
+			next := c.subscriptionURL(c.Users[i].Key)
+			if next == before.Link {
+				t.Fatal("old subscription key survived rotation")
+			}
+			c.Machines[0].GUID = guid
+			if err := f.save(c); err != nil {
+				t.Fatal(err)
+			}
+			checkAPI(t, h, cookie, "member/rotate", jsonObj{}, 400)
+			for range 2 {
+				if role == roleAdmin {
+					v := memberView(t, h, cookie)
+					if !v.Pending || v.Status != "unavailable" || v.Link != "" || len(v.Nodes) != 0 {
+						t.Fatal("pending administrator received a stale grant")
+					}
+				} else {
+					rec := checkAPI(t, h, cookie, "member/me", jsonObj{}, 503)
+					var body jsonObj
+					if json.Unmarshal(rec.Body.Bytes(), &body) != nil || len(body) != 2 || body["pending"] != true || body["error"] != "正在同步订阅" {
+						t.Fatal("pending subscriber received unexpected data")
+					}
+				}
+			}
+			if v := memberView(t, h, sessions[1-i]); v.Pending || v.Link != other.Link {
+				t.Fatal("unrelated account affected by rotation")
+			}
+			f.reconcile(t.Context())
+			v := memberView(t, h, cookie)
+			if v.Pending || v.Link != next || len(v.Nodes) != 1 || v.Nodes[0].Link == "" || v.Nodes[0].Link == before.Nodes[0].Link {
+				t.Fatal("background completion did not publish the planned subscription and updated node")
+			}
+		})
+	}
+}
+
 func TestPortalAccountLifecycle(t *testing.T) {
 	f := newMembers(t)
 	h := f.handler
@@ -144,7 +209,7 @@ func TestPortalIsolationAndQuota(t *testing.T) {
 		"userSave", "userDelete", "machineSave", "accountInvite", "accountSet", "accountPassword", "accountRevoke", "password", "inboundAdvanced",
 		"outboundList", "outboundGet", "outboundExport", "outboundSave", "outboundMove", "outboundDelete", "outboundImport", "outboundTest", "outboundReset",
 		"outboundSourceList", "outboundSourceSave", "outboundSourcePreview", "outboundSourceRefresh", "outboundSourceToggle", "outboundSourceMove", "outboundSourceDelete",
-		"linksGet", "linksSave", "linksSync", "linksCreate", "linksRename", "linksDelete", "inviteCreate", "inviteRevoke",
+		"linksGet", "linksSave", "linksSync", "linksCreate", "linksRename", "linksDelete", "inviteCreate", "inviteRevoke", "syncStatus", "syncNow",
 	} {
 		checkAPI(t, h, cookie, action, jsonObj{"id": f.second.ID}, 401)
 	}

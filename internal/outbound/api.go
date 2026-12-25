@@ -18,6 +18,11 @@ import (
 type API interface {
 	Do(context.Context, string, string, any, any) error
 }
+
+// ErrApplyUnconfirmed means that the panel persisted the requested template
+// and routing references, but did not confirm the corresponding Xray reload.
+var ErrApplyUnconfirmed = errors.New("模板已写入，但面板未确认应用成功")
+
 type object = map[string]any
 
 type request struct {
@@ -133,6 +138,9 @@ func (s *snapshot) commitConfig(ctx context.Context, p API, section string) erro
 	// It can report a restart error after the database transaction committed.
 	err = p.Do(ctx, "POST", "/xray/update", url.Values{"xraySetting": {string(raw)}, "outboundTestUrl": {s.TestURL}}, nil)
 	fresh, check := read(ctx, p)
+	if check != nil && ctx.Err() == nil {
+		fresh, check = read(ctx, p)
+	}
 	if check != nil {
 		return errors.New("写入后无法核对 3x-ui，请刷新并检查 Xray 运行状态")
 	}
@@ -147,7 +155,7 @@ func (s *snapshot) commitConfig(ctx context.Context, p API, section string) erro
 		return fmt.Errorf("面板回读的%s与提交内容不一致，请刷新核对", section)
 	}
 	if err != nil {
-		return errors.New("模板已写入，但面板未确认应用成功，请检查 Xray 状态并刷新")
+		return ErrApplyUnconfirmed
 	}
 	return nil
 }
@@ -157,7 +165,7 @@ func array(v any) []any   { a, _ := v.([]any); return a }
 func str(v any) string    { s, _ := v.(string); return s }
 func tag(o object) string { return str(o["tag"]) }
 func hiddenTag(name string) bool {
-	return strings.HasPrefix(name, "_bl_") || strings.EqualFold(strings.TrimSpace(name), "blocked")
+	return name == "api" || strings.HasPrefix(name, "_bl_") || strings.EqualFold(strings.TrimSpace(name), "blocked")
 }
 func hidden(o object) bool { return hiddenTag(tag(o)) }
 

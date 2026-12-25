@@ -1,4 +1,4 @@
-import {api,state,hasGrant,esc,icon,modal,confirmAction,on} from './ui.js'
+import {api,state,hasGrant,esc,icon,size,modal,confirmAction,on,refresh} from './ui.js'
 
 const machine=id=>state.machines.find(m=>m.id===id)
 const host=m=>new URL(m.url).host
@@ -8,6 +8,12 @@ const readResult=m=>m.inboundError?'入站读取失败 · '+m.inboundError:
 function countLink(m, action, label, count){
  return `<button class="link server-count" data-action="${action}" data-id="${esc(m.id)}"
    aria-label="${label} · ${esc(m.name)} · ${count}" title="${label}">${count} ${icon('arrow')}</button>`
+}
+
+function monthTraffic(t){
+ if(!t)return '<span class="muted">待采样</span>'
+ return `<strong>${size(t.total)}${t.stale?' <small class="warning">上次采样</small>':''}</strong>
+ <div class="muted"><span>上传 ${size(t.up)}</span><span>下载 ${size(t.down)}</span></div>`
 }
 
 function serverRow(m){
@@ -21,12 +27,16 @@ function serverRow(m){
  <td>${m.inboundError?'<span class="warning">读取失败</span>':m.localCount==null?'—':countLink(m,'viewIB','查看入站',m.localCount)}</td>
  <td>${countLink(m,'viewUsers','查看授权用户',users)}</td>
  <td class="mono">${esc(m.version||'—')}</td>
- <td><div class="actions">
+ <td class="server-traffic">${monthTraffic(m.monthTraffic)}</td>
+ <td><div class="actions server-actions">
  ${action('quickIB','plus','创建入站',true)}
  ${action('openOB','outbound','出站管理')}
  ${action('openLinks','route','链路规则')}
  ${action('edit','edit','编辑服务器')}
- ${action('remove','trash','移除服务器')}</div></td></tr>`
+ <div class="server-controls">
+ ${action('remove','trash','移除服务器',true)}
+ ${action('machineReset','shield','重置服务器',true)}
+ </div></div></td></tr>`
 }
 
 export function renderMachines(){
@@ -47,9 +57,10 @@ export function renderMachines(){
  <section class="card" id="fleet">
  <div class="toolbar"><h2>服务器列表</h2><div class="search">${icon('search')}<input type="search" aria-label="搜索服务器" placeholder="搜索名称、地址"></div>
  <select aria-label="按连接状态筛选"><option value="">全部状态</option><option value="online">在线</option><option value="offline">离线</option></select></div>
- <div class="table-wrap"><table><thead><tr><th>服务器</th><th>连接状态</th><th>本地入站</th><th>授权用户</th><th>面板版本</th><th>操作</th></tr></thead>
+ <div class="table-wrap"><table><thead><tr><th>服务器</th><th>连接状态</th><th>本地入站</th><th>授权用户</th><th>面板版本</th><th>本月流量</th><th>操作</th></tr></thead>
  <tbody>${state.machines.map(serverRow).join('')}</tbody></table></div>
- </section>`
+ </section>
+ <p class="hint">本月流量从当月首次采样起，按每台服务器本地入站的上传和下载量累计。每月按 SubAndShare 所在时区归零。</p>`
 }
 
 document.addEventListener('input',e=>{
@@ -58,7 +69,7 @@ document.addEventListener('input',e=>{
  const q=box.querySelector('input').value.trim().toLowerCase()
  const status=box.querySelector('select').value
  const rows=state.machines.filter(m=>(!status||m.online===(status==='online'))&&[m.name,host(m)].some(s=>s.toLowerCase().includes(q)))
- box.querySelector('tbody').innerHTML=rows.map(serverRow).join('')||'<tr><td colspan="6" class="empty">没有匹配的服务器</td></tr>'
+ box.querySelector('tbody').innerHTML=rows.map(serverRow).join('')||'<tr><td colspan="7" class="empty">没有匹配的服务器</td></tr>'
 })
 
 function editor(m){
@@ -110,5 +121,112 @@ on('create',()=>editor())
 on('edit',b=>editor(machine(b.dataset.id)))
 on('remove',b=>{
  const m=machine(b.dataset.id)
- confirmAction('移除服务器',`从本地移除「${esc(m.name)}」的配置。原面板已有的入站将保留。`,'移除服务器',async()=>{await api('machineDelete',{id:m.id})})
+ confirmAction('移除服务器',`仅移除 SubAndShare 与「${esc(m.name)}」的管理连接。原 3x-ui 面板上的入站、出站和路由均保留。`,'移除服务器',async()=>{await api('machineDelete',{id:m.id})})
+})
+
+const resetCounts={
+ inbounds:'本地入站',sources:'出站订阅源',outbounds:'自定义出站',routes:'自定义路由',
+ balancers:'负载均衡',links:'关联链路',profiles:'涉及规则',users:'受影响用户'
+}
+on('machineReset',button=>{
+ const m=machine(button.dataset.id)
+ if(!m || !button.isConnected)return
+ const {id,name}=m
+ let preview,uncertain=false
+ const form=modal({
+  title:`重置服务器「${name}」`,submit:'确认重置服务器',wide:true,
+  body:`<section class="server-reset">
+   <p class="reset-warning"><strong>此操作不可撤销。</strong> 将直接修改 <bdi>${esc(host(m))}</bdi> 上的 3x-ui 配置。</p>
+   <div class="reset-heading"><strong role="status"></strong>
+    <button type="button" class="link" data-preview>${icon('refresh')}重新读取预览</button></div>
+   <dl class="reset-counts" hidden></dl>
+   <ul>
+    <li>删除全部本地入站，包括非本系统创建的入站。相关连接将中断。</li>
+    <li>删除全部出站订阅源。整个 Xray 模板恢复为面板默认值，包括出站、路由、负载均衡、DNS 和策略。</li>
+    <li>移除所有关联链路。跨服链路两端的对应授权和托管路由也会清理。</li>
+    <li>保留管理连接、用户账号、订阅地址和已统计流量。建议先备份面板。</li>
+   </ul>
+   <label><span>请输入完整的服务器名称 <bdi>${esc(name)}</bdi> 确认重置</span>
+    <input name="confirmName" required disabled autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="名称须完全一致"></label>
+  </section>`,
+  onSubmit:async()=>{
+   if(!current() || !preview || field.value!==name)return false
+   const request={id,version:preview.version,confirmName:field.value}
+   // A lost reply can follow a partial reset. Never reuse this authorization.
+   invalidate()
+   reload.disabled=true
+   status.textContent='正在重置服务器…'
+   try{
+    const result=await api('machineReset',request)
+    if(!current())return false
+    if(result!==true)throw new Error('服务器未返回完成确认。')
+    uncertain=false
+    return `服务器「${name}」已重置`
+   }catch(err){
+    if(!current())return false
+    if(err.pending){
+     uncertain=false
+     throw err
+    }
+    uncertain=true
+    reload.disabled=false
+    status.textContent='请重新读取预览并核对剩余操作'
+    form.querySelector('.fields').scrollTop=0
+    throw new Error('未能确认重置完成，部分操作可能已执行。'+err.message)
+   }
+  }
+ })
+ form.classList.add('reset-form')
+ const dialog=form.closest('dialog'), field=form.elements.confirmName
+ const status=form.querySelector('[role=status]'), counts=form.querySelector('dl')
+ const reload=form.querySelector('[data-preview]'), go=form.querySelector('[type=submit]')
+ const error=form.querySelector('.dialog-error')
+ go.className='danger'
+ const current=()=>dialog.open && form.isConnected && button.isConnected && machine(id)===m && location.hash==='#servers'
+ const validate=()=>{go.disabled=!current() || !preview || field.value!==name}
+ function invalidate(){
+  preview=null
+  field.value=''
+  field.disabled=go.disabled=counts.hidden=true
+  counts.replaceChildren()
+ }
+ async function readPreview(){
+  if(!current() || reload.disabled)return
+  invalidate()
+  reload.disabled=error.hidden=true
+  status.textContent='正在读取重置范围…'
+  try{
+   const data=await api('machineResetPreview',{id})
+   if(!current())return
+   if(data?.name!==name)throw new Error('服务器名称已变化，请刷新列表后重新选择。')
+   if(typeof data.version!=='string' || !data.version ||
+     Object.keys(resetCounts).some(k=>!Number.isSafeInteger(data[k]) || data[k]<0)){
+    throw new Error('重置范围不完整，无法确认。')
+   }
+   counts.innerHTML=Object.entries(resetCounts).map(([k,title])=>
+    `<div><dt>${title}</dt><dd>${data[k]}</dd></div>`).join('')
+   preview=data
+   status.textContent=uncertain?'最新影响范围，请重新确认':'影响范围'
+   counts.hidden=field.disabled=false
+  }catch(err){
+   if(!current())return
+   status.textContent='暂时无法读取重置范围'
+   error.textContent=err.message
+   error.hidden=false
+  }finally{
+   reload.disabled=false
+  }
+ }
+ // The shared modal normally enables submit again after a rejected request.
+ const submit=form.onsubmit
+ form.onsubmit=async event=>{await submit(event);validate()}
+ field.oninput=validate
+ reload.onclick=readPreview
+ const leave=()=>{if(form.isConnected)dialog.close()}
+ window.addEventListener('hashchange',leave)
+ dialog.addEventListener('close',()=>{
+  window.removeEventListener('hashchange',leave)
+  if(uncertain && button.isConnected && !dialog.open)refresh(true).catch(()=>{})
+ },{once:true})
+ readPreview()
 })

@@ -25,6 +25,7 @@ import (
 type machine struct {
 	ID, Name, GUID string
 	Config         panel.Config
+	Traffic        *serverTraffic `json:",omitempty"`
 }
 
 // 3x-ui IDs are unique only within a single panel.
@@ -34,17 +35,20 @@ type inboundRef struct {
 }
 
 type panelBinding struct {
-	MachineID  string
-	Record     subscription.Record
-	UUID       string
-	NextRecord *subscription.Record
-	NextUUID   string
-	IDs        []int
-	Creating   bool
-	Closing    *counter
-	Transit    bool
-	Double     bool
-	Outbound   map[string]any
+	MachineID      string
+	Record         subscription.Record
+	UUID           string
+	NextRecord     *subscription.Record
+	NextUUID       string
+	IDs            []int
+	Creating       bool
+	Closing        *counter
+	Transit        bool
+	TransitBlocked bool `json:",omitempty"`
+	Double         bool
+	Multiplier     multiplier      `json:",omitempty"`
+	Checkpoint     *rateCheckpoint `json:",omitempty"`
+	Outbound       map[string]any
 }
 
 type subscriber struct {
@@ -59,21 +63,28 @@ type subscriber struct {
 	MonthBase     int64 `json:",omitempty"` // charged bytes before this month when the quota carries over
 	Capped        bool
 	ResetQueue    []string
+	ResetInFlight string `json:",omitempty"`
 	LastError     string
 }
 
 type config struct {
-	AdminUsername  string
-	Salt, Hash     []byte
-	Machines       []machine
-	Users          []subscriber
-	Profiles       []linkProfile
-	Invites        []invitation
-	LinkMachines   []string // panels awaiting a routing update, including retired paths
-	LinksPending   bool
-	PendingProfile string
-	LinksError     string
-	PublicURL      string
+	AdminUsername   string
+	Salt, Hash      []byte
+	Machines        []machine
+	Users           []subscriber
+	Profiles        []linkProfile
+	Invites         []invitation
+	LinkMachines    []string            // panels awaiting a routing update, including retired paths
+	PendingApply    []string            `json:",omitempty"`
+	PendingInbound  *inboundChange      `json:",omitempty"`
+	DetachKeys      map[string][]string `json:",omitempty"` // user ID to confirmed managed grants, never remote inbound IDs
+	Rotation        *rotationPlan       `json:",omitempty"`
+	LastRotation    *rotationReport     `json:",omitempty"`
+	RotationBatches []string            `json:",omitempty"`
+	LinksPending    bool
+	PendingProfile  string
+	LinksError      string
+	PublicURL       string
 }
 
 func (c config) machine(id string) (machine, bool) {

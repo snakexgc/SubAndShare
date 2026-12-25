@@ -59,8 +59,7 @@ jobs:
             tar --owner=0 --group=0 --numeric-owner --mtime="@$timestamp" -czf "$RELEASE_DIR/SubAndShare-linux-$arch.tar.gz" -C "$stage" "$binary" README.md
           done
 
-          image="ghcr.io/${GITHUB_REPOSITORY,,}:$GITHUB_REF_NAME"
-          sed "s|subandshare:local|$image|" compose.yaml > "$RELEASE_DIR/compose.yaml"
+          cp compose.yaml "$RELEASE_DIR/compose.yaml"
           (cd "$RELEASE_DIR" && sha256sum *.zip *.tar.gz compose.yaml > SHA256SUMS)
 
       - name: Publish GitHub Release

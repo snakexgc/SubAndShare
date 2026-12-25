@@ -15,6 +15,42 @@ import (
 
 type counter struct{ Up, Down int64 }
 
+// An unavailable entry has no live counters. Keep the most recent raw
+// sample for partial feeds and snapshot it in the durable rotation plan.
+// A cached value must never authorize an increase in quota.
+func (s *server) rememberUsage(record subscription.Record, raw counter) {
+	s.pool.Lock()
+	defer s.pool.Unlock()
+	if s.observed == nil {
+		s.observed = make(map[subscription.Record]counter)
+	}
+	s.observed[record] = raw
+}
+
+func (s *server) lastUsage(b panelBinding) counter {
+	s.pool.Lock()
+	defer s.pool.Unlock()
+	raw := s.observed[b.Record]
+	if cp := b.Checkpoint; cp != nil && (raw.Up < cp.Raw.Up || raw.Down < cp.Raw.Down) {
+		return cp.Raw
+	}
+	return raw
+}
+
+func (s *server) pruneUsage(c config) {
+	active := make(map[subscription.Record]bool)
+	for _, u := range c.Users {
+		for _, b := range u.Panels {
+			if !b.Transit {
+				active[b.Record] = true
+			}
+		}
+	}
+	s.pool.Lock()
+	defer s.pool.Unlock()
+	maps.DeleteFunc(s.observed, func(r subscription.Record, _ counter) bool { return !active[r] })
+}
+
 func (v *counter) add(next counter) bool {
 	if next.Up < 0 || next.Down < 0 || next.Up > math.MaxInt64-next.Down || v.Up > math.MaxInt64-v.Down-next.Up-next.Down {
 		return false
@@ -25,19 +61,14 @@ func (v *counter) add(next counter) bool {
 }
 func (v counter) spent(total int64) bool { return total > 0 && v.Up >= total-v.Down }
 
-// Each entry client accounts for one subscriber's path. Cross-server paths
-// are charged twice, while native transit statistics remain separate.
+// Only the entry is billed. The transit's physical counters stay separate.
 func (u subscriber) addUsage(total *counter, key string, raw counter) bool {
 	b := u.Panels[key]
 	if b.Transit {
 		return true
 	}
-	next := *total
-	if !next.add(raw) || b.Double && !next.add(raw) {
-		return false
-	}
-	*total = next
-	return true
+	charged, ok := b.charge(raw)
+	return ok && total.add(charged)
 }
 
 func (s *server) currentUsage(ctx context.Context, c config, u subscriber) (counter, error) {
@@ -45,6 +76,15 @@ func (s *server) currentUsage(ctx context.Context, c config, u subscriber) (coun
 	var failures []error
 	for key, b := range u.Panels {
 		if b.Transit || b.Creating {
+			continue
+		}
+		if path := c.pathRotation(u, linkEdge{ID: key}); path != nil {
+			if !u.addUsage(&total, key, path.Usage) {
+				return total, subscription.ErrDenied
+			}
+			if !path.Entry {
+				failures = append(failures, subscription.ErrPartial)
+			}
 			continue
 		}
 		if b.Closing != nil {
@@ -69,6 +109,7 @@ func (s *server) currentUsage(ctx context.Context, c config, u subscriber) (coun
 			failures = append(failures, fmt.Errorf("%s：%w", m.Name, err))
 			continue
 		}
+		s.rememberUsage(b.Record, counter{v.Up, v.Down})
 		if !u.addUsage(&total, key, counter{v.Up, v.Down}) {
 			return total, subscription.ErrDenied
 		}
@@ -79,28 +120,46 @@ func (s *server) currentUsage(ctx context.Context, c config, u subscriber) (coun
 func (u *subscriber) beginReset() {
 	u.Pending = "重置"
 	u.ResetQueue = slices.Sorted(maps.Keys(u.Panels))
+	u.ResetInFlight = ""
 }
 
 func (s *server) resetPanels(ctx context.Context, c *config, u *subscriber) error {
-	var failures []error
 	for _, id := range slices.Clone(u.ResetQueue) {
 		b := u.Panels[id]
 		p, err := s.verifiedPanel(ctx, *c, b.MachineID)
-		if err == nil {
-			err = subscription.Reset(ctx, p, b.Record)
-		}
 		if err != nil {
-			m, _ := c.machine(b.MachineID)
-			failures = append(failures, fmt.Errorf("%s：%w", m.Name, err))
-			continue
+			return err
 		}
+		if u.ResetInFlight == id {
+			// A lost reply is ambiguous. Never erase usage that may have
+			// accrued after a successful reset.
+			v, err := subscription.Get(ctx, p, b.Record)
+			if err != nil {
+				return err
+			}
+			if v.Up != 0 || v.Down != 0 {
+				return errors.New("重置结果未确认且已有流量，请核对后确认重试重置")
+			}
+		} else {
+			u.ResetInFlight = id
+			if err = s.save(*c); err != nil {
+				return err
+			}
+			if err = subscription.Reset(ctx, p, b.Record); err != nil {
+				if !errors.Is(err, subscription.ErrPartial) {
+					u.ResetInFlight = ""
+				}
+				return err
+			}
+		}
+		u.ResetInFlight = ""
+		b.Checkpoint = nil
+		s.rememberUsage(b.Record, counter{})
+		u.Panels[id] = b
 		u.ResetQueue = slices.DeleteFunc(u.ResetQueue, func(machine string) bool { return machine == id })
 		if err = s.save(*c); err != nil {
 			return err
 		}
-	}
-	if len(failures) > 0 {
-		return errors.Join(failures...)
 	}
 	u.Capped, u.Carried, u.Month, u.MonthBase = false, counter{}, monthNow(), 0
 	return s.save(*c)
@@ -127,11 +186,19 @@ func (s *server) reconcile(ctx context.Context) {
 	if err != nil {
 		return
 	}
+	if snapshot.hasPending() {
+		s.retryPending(ctx)
+		snapshot, err = s.load()
+		if err != nil {
+			return
+		}
+	}
+	s.pruneUsage(snapshot)
 	for _, u := range snapshot.Users {
 		if ctx.Err() != nil {
 			return
 		}
-		if !u.Desired.Enable || u.Pending != "" || snapshot.syncing(u) {
+		if !u.Desired.Enable || u.Pending != "" || snapshot.PendingInbound == nil && snapshot.syncing(u) {
 			continue
 		}
 		if u.Month >= monthNow() && !u.Capped {
@@ -147,6 +214,7 @@ func (s *server) reconcile(ctx context.Context) {
 		}
 		s.enforce(ctx, u)
 	}
+	s.pollServerTraffic(ctx, snapshot)
 }
 
 func (s *server) enforce(ctx context.Context, prior subscriber) {
@@ -159,7 +227,9 @@ func (s *server) enforce(ctx context.Context, prior subscriber) {
 	if err != nil {
 		return
 	}
-	if c.syncing(prior) {
+	// Inbound edits keep clients live. Continue enforcing caps while
+	// waiting for an updated relay address or a panel reload.
+	if c.PendingInbound == nil && c.syncing(prior) {
 		return
 	}
 	idx := slices.IndexFunc(c.Users, func(x subscriber) bool { return sameGrant(prior, x) })
@@ -170,10 +240,8 @@ func (s *server) enforce(ctx context.Context, prior subscriber) {
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	month := monthNow()
-	if u.Desired.Monthly && u.Month < month {
-		if c.LinksPending || slices.ContainsFunc(c.Users, func(u subscriber) bool { return u.Pending != "" }) {
-			return
-		}
+	if u.Desired.Monthly && u.Month < month && (!c.pendingWork() ||
+		c.independentOfRotation(*u) && !slices.ContainsFunc(c.Users, func(v subscriber) bool { return v.Pending != "" })) {
 		u.beginReset()
 		if s.save(c) == nil {
 			_ = s.finishUser(ctx, &c, idx)
@@ -184,7 +252,7 @@ func (s *server) enforce(ctx context.Context, prior subscriber) {
 		usage, err := s.currentUsage(ctx, c, *u)
 		// A partial read can prove exhaustion, but cannot establish the
 		// month boundary for a cumulative quota. Retry it on the next poll.
-		if u.Month < month && err == nil {
+		if u.Month < month && !u.Desired.Monthly && err == nil {
 			u.Month, u.MonthBase = month, usage.Up+usage.Down
 		}
 		u.Capped = u.Capped || usage.spent(u.Desired.Total)

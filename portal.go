@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -26,31 +27,34 @@ func (s *server) portalRoutes(mux *http.ServeMux) {
 }
 
 type portalNode struct {
-	MachineName string `json:"machineName"`
-	Relay       bool   `json:"relay,omitempty"`
-	Name        string `json:"name"`
-	Protocol    string `json:"protocol"`
-	Network     string `json:"network"`
-	Security    string `json:"security"`
-	Port        int    `json:"port"`
-	Enable      bool   `json:"enable"`
-	Link        string `json:"link,omitempty"`
+	MachineName string     `json:"machineName"`
+	Relay       bool       `json:"relay,omitempty"`
+	Multiplier  multiplier `json:"multiplier"`
+	Name        string     `json:"name"`
+	Protocol    string     `json:"protocol"`
+	Network     string     `json:"network"`
+	Security    string     `json:"security"`
+	Port        int        `json:"port"`
+	Enable      bool       `json:"enable"`
+	Link        string     `json:"link,omitempty"`
 }
 
 // Expose only the subscriber's own client URIs, never server keys or panel records.
 type portalData struct {
-	Role       string       `json:"role"`
-	Username   string       `json:"username"`
-	Name       string       `json:"name"`
-	Status     string       `json:"status"`
-	Monthly    bool         `json:"monthly"`
-	Up         int64        `json:"up"`
-	Down       int64        `json:"down"`
-	Total      int64        `json:"total"`
-	Remaining  int64        `json:"remaining"`
-	ExpiryTime int64        `json:"expiryTime"`
-	Link       string       `json:"link"`
-	Nodes      []portalNode `json:"nodes"`
+	Role         string       `json:"role"`
+	Username     string       `json:"username"`
+	Name         string       `json:"name"`
+	Status       string       `json:"status"`
+	Pending      bool         `json:"pending,omitempty"`
+	UsagePending bool         `json:"usagePending,omitempty"`
+	Monthly      bool         `json:"monthly"`
+	Up           int64        `json:"up"`
+	Down         int64        `json:"down"`
+	Total        int64        `json:"total"`
+	Remaining    int64        `json:"remaining"`
+	ExpiryTime   int64        `json:"expiryTime"`
+	Link         string       `json:"link"`
+	Nodes        []portalNode `json:"nodes"`
 }
 
 // An administrator has no implicit grant. Only an explicitly associated
@@ -115,7 +119,13 @@ func (s *server) personalAction(w http.ResponseWriter, r *http.Request, action s
 		}
 		i := slices.IndexFunc(c.Users, func(x subscriber) bool { return x.ID == u.ID })
 		if err := s.rotateUser(r.Context(), &c, i, true); err != nil {
-			fail(w, 400, err.Error())
+			// The replacement key is already durable. Never expose panel
+			// diagnostics to members or invite them to rotate it again.
+			if errors.Is(err, errSaved) {
+				respond(w, http.StatusAccepted, jsonObj{"pending": true})
+				return
+			}
+			fail(w, 400, "暂时无法更换订阅链接，请稍后再试")
 			return
 		}
 		respond(w, 200, true)
@@ -129,24 +139,30 @@ func (s *server) portalMe(w http.ResponseWriter, r *http.Request) {
 		denied()
 		return
 	}
-	epoch := s.keyEpoch.Load()
 	c, err := s.load()
 	if err != nil {
 		fail(w, 503, "无法读取配置")
 		return
 	}
+	// Report only this session's own outstanding subscription work.
+	u := c.personalSubscription(sess)
+	pending := u != nil && (c.syncing(*u) || u.Pending != "")
 	// Keep the console available to administrators during panel outages.
 	adminView := func(status string) {
-		respond(w, 200, portalData{Role: roleAdmin, Username: c.AdminUsername, Status: status, Nodes: []portalNode{}})
+		respond(w, 200, portalData{Role: roleAdmin, Username: c.AdminUsername, Status: status,
+			Pending: pending && status == "unavailable", Nodes: []portalNode{}})
 	}
 	unavailable := func() {
 		if sess.role == roleAdmin {
 			adminView("unavailable")
 			return
 		}
+		if pending {
+			respond(w, http.StatusServiceUnavailable, jsonObj{"pending": true, "error": "正在同步订阅"})
+			return
+		}
 		fail(w, 503, "暂时无法核对订阅信息，请稍后刷新")
 	}
-	u := c.personalSubscription(sess)
 	if u == nil {
 		if sess.role == roleAdmin {
 			adminView("unassigned")
@@ -159,7 +175,7 @@ func (s *server) portalMe(w http.ResponseWriter, r *http.Request) {
 		adminView("disabled")
 		return
 	}
-	if c.syncing(*u) || u.Pending != "" || epoch%2 != 0 {
+	if pending {
 		unavailable()
 		return
 	}
@@ -179,7 +195,7 @@ func (s *server) portalMe(w http.ResponseWriter, r *http.Request) {
 	}
 	// Recheck the session, assignment, URL and grant after remote calls.
 	fresh, err := s.load()
-	if err != nil || fresh.PublicURL != c.PublicURL || !samePanels(c, fresh, *u) || epoch != s.keyEpoch.Load() {
+	if err != nil || fresh.PublicURL != c.PublicURL || !samePanels(c, fresh, *u) {
 		unavailable()
 		return
 	}
@@ -224,6 +240,11 @@ func sameIDs(a, b []int) bool {
 }
 
 func (s *server) panelShare(ctx context.Context, c config, u subscriber, e linkEdge) (out panelShare) {
+	if path := c.pathRotation(u, e); path != nil {
+		// Do not query an unavailable panel or publish the old credentials.
+		out.usage = path.Usage
+		return
+	}
 	b, ok := u.Panels[e.ID]
 	if !ok || b.Closing != nil || b.Creating || b.NextRecord != nil || !sameIDs(b.IDs, []int{e.InboundID}) {
 		out.err = subscription.ErrDenied
@@ -238,10 +259,11 @@ func (s *server) panelShare(ctx context.Context, c config, u subscriber, e linkE
 	}
 	var v subscription.View
 	var links []string
-	if u.Capped {
+	blocked := e.cross() && u.Panels[e.hop()].TransitBlocked
+	if u.Capped || blocked {
 		v, err = subscription.Get(ctx, p, b.Record)
 	} else {
-		v, links, err = subscription.PortalLinks(ctx, p, b.Record, u.Desired.native(b.IDs, false))
+		v, links, err = subscription.PortalLinks(ctx, p, b.Record, u.native(e, e.ID, false))
 	}
 	if err != nil || !sameIDs(v.InboundIDs, b.IDs) || v.UUID != b.UUID || v.Flow != "xtls-rprx-vision" {
 		out.err = subscription.ErrDenied
@@ -251,6 +273,10 @@ func (s *server) panelShare(ctx context.Context, c config, u subscriber, e linkE
 		return
 	}
 	out.usage = counter{v.Up, v.Down}
+	s.rememberUsage(b.Record, out.usage)
+	if blocked {
+		return
+	}
 	out.disabled = !v.Enable && !v.Expired() && !v.Exhausted()
 	if e.cross() {
 		h, ok := u.Panels[e.hop()]
@@ -292,7 +318,7 @@ func (s *server) panelShare(ctx context.Context, c config, u subscriber, e linkE
 		}
 		name = m.Name + " · " + remark + " → " + exit.Name + " · " + e.OutboundTag
 	}
-	node := portalNode{MachineName: m.Name, Relay: e.cross(), Name: name, Protocol: row.Protocol, Network: row.Network, Security: row.Security, Port: row.Port, Enable: eligible(row)}
+	node := portalNode{MachineName: m.Name, Relay: e.cross(), Multiplier: e.rate(), Name: name, Protocol: row.Protocol, Network: row.Network, Security: row.Security, Port: row.Port, Enable: eligible(row)}
 	if node.Enable {
 		for _, link := range links {
 			parsed, err := url.Parse(link)
@@ -327,6 +353,9 @@ func (s *server) aggregate(ctx context.Context, c config, u subscriber) (portalD
 	var links []string
 	disabled := !u.Desired.Enable
 	for i, part := range parts {
+		if path := c.pathRotation(u, edges[i]); path != nil && !path.Entry {
+			out.UsagePending = true
+		}
 		if part.err != nil {
 			return portalData{}, nil, part.err
 		}

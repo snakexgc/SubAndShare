@@ -1,5 +1,5 @@
 import {api, state, esc, icon, toast, modal, refresh, on, connect, clearState} from './ui.js'
-import {renderInbounds,openInbound} from './inbounds.js'
+import {renderInbounds,openInbound,rotationAction} from './inbounds.js'
 import {renderUsers,openInvite,openOwner} from './users.js'
 import {renderMachines} from './machines.js'
 import {renderOutbounds,mountOutbounds} from './outbounds.js'
@@ -62,6 +62,7 @@ function draw(){
  if(!page)return location.replace('/portal/')
  logged=true
  const [title,glyph,cta,action,body]=views[page]
+ const reset=state.users.find(u=>u.resetUnconfirmed)
  document.title=title+' · SubAndShare'
  const counts={servers:state.machines.length,inbounds:state.inbounds.length,users:state.users.length}
  const now=new Date().toLocaleTimeString('zh-CN',{hour12:false})
@@ -78,9 +79,16 @@ function draw(){
  <div class="content">
  <div class="heading"><h1>${title}</h1>
  ${cta?`<div class="actions page-actions">
- ${page==='inbounds'?`<button data-action="ib-rotate" ${state.inbounds.some(r=>r.rotation)?'':'disabled'}>${icon('refresh')}快速轮换</button>`:''}
+ ${page==='inbounds'?rotationAction():''}
  ${page==='users'&&!state.users.some(u=>u.account.status==='admin')?`<button data-action="addOwner">${icon('crown')}添加我的订阅</button>`:''}
  <button class="primary" data-action="${action}" ${page==='inbounds'&&!state.machines.length?'disabled title="请先添加服务器"':''}>${icon('plus')}${cta}</button></div>`:''}</div>
+ ${reset?`<div class="notice sync-notice" role="status"><div>「${esc(reset.name)}」的流量清零结果尚未确认，后台会继续核对计数。若确认需要再次清零，可在此重试。</div>
+ <button data-action="userRetry" data-id="${esc(reset.id)}">${icon('refresh')}重试重置</button></div>`:
+ state.rotationBatch?`<div class="notice sync-notice" role="status"><div><strong>快速轮换正在后台进行。</strong>
+ ${state.rotationPending?.length?`还有 ${state.rotationPending.length} 台服务器待处理。`:'正在核对入站和用户凭据。'}</div>
+ ${page==='inbounds'?'':'<button data-action="ib-rotate">查看轮换进度</button>'}</div>`:
+ state.syncPending?`<div class="notice sync-notice" role="status"><div><strong>修改已保存，后台将自动继续同步。</strong>
+ ${state.syncError?`<div>${esc(state.syncError)}</div>`:''}</div><button data-action="syncNow">${icon('refresh')}立即重试</button></div>`:''}
  ${body()}
  </div>
  </main>
@@ -156,7 +164,7 @@ function login(setup=false,token='',switching=false){
    if(token && (result.pending || result.disabled)){
     history.replaceState(null,'','/')
     return registrationMessage('注册成功',result.pending
-     ? '账号已创建。请联系管理员完成订阅同步，之后用刚设置的账号登录。'
+     ? '账号已创建。后台正在同步订阅，请稍后使用刚设置的账号登录。'
      : '账号已创建。请联系管理员启用订阅后再登录。')
    }
    sessions?.postMessage('changed')

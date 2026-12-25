@@ -58,7 +58,7 @@ function row(u) {
     </td>
     <td>${u.expiryTime ? dateFormat.format(u.expiryTime) : '永久'}</td>
     <td><div class="actions">
-      ${u.pending ? (state.linksPending ? '<a href="#links">链路同步</a>' : action('Retry', 'refresh', '重试' + esc(u.pending), '重试')) : ''}
+      ${u.pending ? (state.linksPending ? '<button data-action="syncNow">重试同步</button>' : action('Retry', 'refresh', '重试' + esc(u.pending), '重试')) : ''}
       ${label === '已启用' && u.link && u.grants.length ? action('Copy', 'copy', '复制订阅链接', '复制链接') : ''}
       ${!u.pending ? action('Edit', 'edit', '编辑用户') : ''}
       ${!u.pending && u.enable ? action('Reset', 'refresh', '重置流量') : ''}
@@ -238,7 +238,7 @@ function subscriptionForm(u, owner = false) {
     const profile = state.profiles.find(p => p.id === select.value)
     const changed = u && u.profileId !== select.value
     hint.textContent = (!profile?.nodeCount ? '此规则暂无节点。' : '') +
-      (changed ? '保存后将切换到所选规则，移除的节点会失效，已用流量保留。' : '仅分配所选规则中的节点。跨服务器节点按两倍流量扣除。')
+      (changed ? '保存后将切换到所选规则，移除的节点会失效，已用流量保留。' : '仅分配所选规则中的节点，流量按各节点设置的倍率扣除。')
     hint.classList.toggle('warning', !profile?.nodeCount || !!changed)
   }
   select.onchange()
@@ -455,7 +455,8 @@ for (const [action, title, detail] of [
     if (!u) return
     const deleting = action === 'userRetry' && u.pending === '删除'
     const label = action === 'userRetry' ? title + u.pending : title
-    const message = deleting ? '继续删除各服务器上的关联客户端和记录。此操作无法撤销。' : detail
+    const message = deleting ? '继续删除各服务器上的关联客户端和记录。此操作无法撤销。' :
+      action === 'userRetry' && u.resetUnconfirmed ? '面板未确认上次清零结果。继续将再次清零该账号，可能清除上次重置后产生的流量。请先核对用量。' : detail
     return confirmAction(label, `<strong>${esc(u.name)}</strong><p>${message}</p>`, label, () => api(action, { id: u.id }))
   })
 }

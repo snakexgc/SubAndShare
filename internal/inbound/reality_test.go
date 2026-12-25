@@ -15,7 +15,7 @@ func fixture(t *testing.T) *mock {
 		"/server/getNewVlessEnc": object{"auths": []object{
 			{"id": "x25519_random", "decryption": "wrong", "encryption": "wrong"},
 			{"id": "mlkem768", "decryption": "unwanted", "encryption": "unwanted"},
-			{"id": "mlkem768_random", "decryption": "mlkem768x25519plus.random.600s.secret-dec", "encryption": "mlkem768x25519plus.random.0rtt.client"},
+			panelAuth(t, "mlkem768_random"),
 		}},
 		"/server/getNewX25519Cert": object{"privateKey": "secret-key", "publicKey": "client-public"},
 		"/server/getNewmldsa65":    object{"seed": "secret-seed", "verify": "client-verify"},
@@ -55,7 +55,8 @@ func TestRealityProfile(t *testing.T) {
 			t.Fatal("unexpected inbound defaults")
 		}
 		settings := b["settings"].(object)
-		if settings["decryption"] != "mlkem768x25519plus.random.600s.secret-dec" || settings["encryption"] != "mlkem768x25519plus.random.0rtt.client" || string(encoded(t, settings["testseed"])) != "[900,500,900,256]" || len(settings["clients"].([]any)) != 0 {
+		want := api.replies["/server/getNewVlessEnc"].(object)["auths"].([]object)[2]
+		if settings["decryption"] != want["decryption"] || settings["encryption"] != want["encryption"] || string(encoded(t, settings["testseed"])) != "[900,500,900,256]" || len(settings["clients"].([]any)) != 0 {
 			t.Fatal("wrong encryption pair, testseed or clients")
 		}
 		st := b["streamSettings"].(object)

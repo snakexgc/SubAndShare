@@ -17,7 +17,6 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
-          fetch-depth: 0
           persist-credentials: false
 
       - name: Resolve image tags
@@ -31,9 +30,8 @@ jobs:
           fi
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
           tags="$image:$GITHUB_REF_NAME"
-          # Keep prereleases and rebuilds of older versions from moving latest.
-          stable=$(git tag --sort=version:refname | awk '/^v[0-9]+\.[0-9]+\.[0-9]+$/ {last=$0} END {print last}')
-          if [[ "$GITHUB_REF_NAME" == "$stable" ]]; then
+          # Every tag publishes the same multi-platform image under both names.
+          if [[ "$GITHUB_REF_NAME" != "latest" ]]; then
             tags="$tags,$image:latest"
           fi
           printf 'tags=%s\n' "$tags" >> "$GITHUB_OUTPUT"

@@ -105,7 +105,7 @@ function validate(out, tags) {
   if (typeof tag !== 'string' || !tag.trim() || tag !== tag.trim() || /\p{Cc}/u.test(tag)) {
     throw new Error('请填写标签，不能包含首尾空格或控制字符。')
   }
-  if (tag.startsWith('_bl_') || tag.startsWith('sas-link-') || tag.toLowerCase() === 'blocked' || tag === '-alltags-') throw new Error('该标签已被系统保留，请换一个。')
+  if (tag.startsWith('_bl_') || tag.startsWith('sas-link-') || tag.toLowerCase() === 'blocked' || tag === '-alltags-' || tag === 'api') throw new Error('该标签已被系统保留，请换一个。')
   if (tags.includes(tag)) throw new Error('此服务器已有同名出站，请换一个标签。')
   if (stream?.sockopt?.dialerProxy === tag) throw new Error('前置代理不能指向当前出站。')
   if (isProxy(p) || hasStream(p)) {

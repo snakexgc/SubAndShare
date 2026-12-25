@@ -13,6 +13,7 @@ const states = {
   empty: ['暂无可用节点', '暂无可用节点，请联系管理员。']
 }
 let link = '', revision = 0
+let retryTimer, retryRead
 const sessions = 'BroadcastChannel' in window ? new BroadcastChannel('sas-portal-session') : null
 const share = $('#share-dialog')
 
@@ -26,6 +27,7 @@ async function api(path, data = {}) {
   if (!res.ok || !result) {
     const error = new Error(res.status < 500 && result?.error || '暂时无法获取数据，请稍后再试。')
     error.status = res.status
+    error.pending = result?.pending === true
     throw error
   }
   return result
@@ -75,6 +77,7 @@ function clearDetails() {
 
 function clearAccount() {
   revision++
+  stopPolling()
   clearDetails()
   $('#who').textContent = ''
   $('#who').removeAttribute('title')
@@ -167,8 +170,11 @@ bindDialog('password', async ({old, password, repeat}) => {
 })
 
 bindDialog('rotate', async () => {
-  await api('/api/member/rotate')
+  const id = revision
+  const result = await api('/api/member/rotate')
+  if (id !== revision) return
   sessions?.postMessage('link-changed')
+  if (result.pending) return waitForSync(++revision, true)
   clearDetails()
   refresh(true)
 })
@@ -220,7 +226,8 @@ function renderNodes(nodes, active) {
     if (enabled) available++
     const name = node.name || '未命名节点'
     row.querySelector('strong').textContent = name
-    row.querySelector('.node-name .muted').textContent = (node.machineName || '') + (node.relay ? ' · 中转流量按 2 倍计费' : '')
+    const rate = node.multiplier ?? (node.relay ? 2 : 1)
+    row.querySelector('.node-name .muted').textContent = [node.machineName, node.relay && '跨机中转', rate === 0 ? '不扣流量' : rate + ' 倍流量'].filter(Boolean).join(' · ')
     row.querySelector('.protocol').textContent = node.protocol.toUpperCase()
     const transport = node.network === 'tcp' ? 'RAW' : node.network
     row.querySelector('.transport').textContent = [transport, node.security !== 'none' && node.security]
@@ -256,14 +263,14 @@ function render(data, rotated) {
   $('#status').hidden = false
 
   $('#balance-title').textContent = data.monthly ? '本月剩余流量' : '剩余流量'
-  const remaining = data.total ? size(Math.max(0, data.remaining)) : '不限'
+  const remaining = data.total ? data.usagePending ? '待核对' : size(Math.max(0, data.remaining)) : '不限'
   const [amount, unit] = remaining.split(' ')
   $('#balance').textContent = amount
   $('#unit').textContent = unit || ''
   const used = data.up + data.down
   $('#up').textContent = size(data.up)
   $('#down').textContent = size(data.down)
-  $('#used').textContent = '已用 ' + size(used)
+  $('#used').textContent = '已用 ' + size(used) + (data.usagePending ? '（部分待核对）' : '')
   $('#total').textContent = data.total ? '共 ' + size(data.total) : '不限流量'
   meter.hidden = !data.total
   if (data.total) {
@@ -283,12 +290,28 @@ function render(data, rotated) {
   $('#dashboard').hidden = false
 }
 
-async function refresh(rotated = false) {
+function stopPolling() {
+  clearTimeout(retryTimer)
+  retryRead = null
+}
+
+// Only read the signed-in subscriber's own view. The server resumes the
+// saved operation independently, even if the portal is closed.
+function waitForSync(id, rotated) {
+  placeholder(rotated ? '订阅链接已更换' : '正在同步订阅', '同步完成后会自动显示最新的订阅信息。')
+  retryRead = () => {
+    if (id === revision && !document.hidden) refresh(rotated, true)
+  }
+  if (!document.hidden) retryTimer = setTimeout(retryRead, 5000)
+}
+
+async function refresh(rotated = false, waiting = false) {
+  stopPolling()
   closeShare()
   const id = ++revision
   const button = $('#refresh')
   button.disabled = $('#rotate').disabled = true
-  if ($('#dashboard').hidden) {
+  if ($('#dashboard').hidden && !waiting) {
     placeholder(rotated ? '订阅链接已更换' : '正在读取订阅信息…', '正在汇总节点和流量数据。')
   }
   $('#updated').textContent = '正在刷新…'
@@ -296,19 +319,22 @@ async function refresh(rotated = false) {
   try {
     const data = await api('/api/member/me')
     if (id !== revision) return
+    if (data.pending || waiting && data.status === 'unavailable') return waitForSync(id, rotated)
     render(data, rotated)
   } catch (error) {
     if (id !== revision) return
     if (error.status === 401) return goToLogin()
+    if (error.pending || waiting && (!error.status || error.status >= 500)) return waitForSync(id, rotated)
     offline()
   } finally {
     if (id === revision) button.disabled = $('#rotate').disabled = false
   }
 }
 
-$('#refresh').onclick = () => refresh()
+$('#refresh').onclick = () => retryRead ? retryRead() : refresh()
 $('#logout').onclick = async () => {
   const id = ++revision
+  stopPolling()
   clearDetails()
   $('#password').disabled = $('#logout').disabled = $('#refresh').disabled = true
   try {
@@ -365,8 +391,11 @@ if (sessions) sessions.onmessage = ({data}) => {
 }
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
+    clearTimeout(retryTimer)
     showLink(false)
     closeShare()
+  } else {
+    retryRead?.()
   }
 })
 window.addEventListener('pagehide', () => {

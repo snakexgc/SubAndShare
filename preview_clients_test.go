@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 )
@@ -25,13 +26,29 @@ func (c *previewClient) traffic() previewRow {
 
 // Match the built-in preview panels' advertised endpoints. Use a separate
 // UUID for each client so a subscription from another user is detectable.
-func (c *previewClient) previewLink(id int) string {
-	enc := "none"
-	if id == 1 {
-		enc = "mlkem768x25519plus.random.0rtt." + strings.Repeat("preview-only-", 75)
+func (c *previewClient) previewLink(row previewRow) string {
+	settings := row["settings"].(previewRow)
+	reality := row["streamSettings"].(previewRow)["realitySettings"].(previewRow)
+	client := reality["settings"].(previewRow)
+	q := url.Values{
+		"encryption": {"none"}, "fp": {"edge"}, "security": {"reality"}, "sni": {"www.example.org"},
+		"type": {"tcp"}, "flow": {"xtls-rprx-vision"}, "pbk": {strings.Repeat("A", 43)}, "sid": {"ab"},
 	}
-	return fmt.Sprintf("vless://%s@server%d.example.com:%d?encryption=%s&fp=edge&security=reality&sni=www.example.org&type=tcp&flow=xtls-rprx-vision&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=ab#preview-%d",
-		c.fields["uuid"], id, 442+id, enc, id)
+	if value, _ := settings["encryption"].(string); value != "" {
+		q.Set("encryption", value)
+	}
+	for param, key := range map[string]string{"pbk": "publicKey", "fp": "fingerprint", "spx": "spiderX", "pqv": "mldsa65Verify"} {
+		if value, _ := client[key].(string); value != "" {
+			q.Set(param, value)
+		}
+	}
+	if names, _ := reality["serverNames"].([]any); len(names) > 0 {
+		q.Set("sni", names[0].(string))
+	}
+	if ids, _ := reality["shortIds"].([]any); len(ids) > 0 {
+		q.Set("sid", ids[0].(string))
+	}
+	return fmt.Sprintf("vless://%s@%s:%v?%s#preview-%d", c.fields["uuid"], row["shareAddr"], row["port"], q.Encode(), row["id"])
 }
 
 func (cs previewClients) withGrants(rows []previewRow) []previewRow {
@@ -40,7 +57,7 @@ func (cs previewClients) withGrants(rows []previewRow) []previewRow {
 		if !ok {
 			continue
 		}
-		var clients []previewRow
+		clients := []previewRow{}
 		for _, c := range cs {
 			if slices.Contains(c.ids, any(float64(row["id"].(int)))) {
 				client := maps.Clone(c.fields)
@@ -56,7 +73,7 @@ func (cs previewClients) withGrants(rows []previewRow) []previewRow {
 	return rows
 }
 
-func (cs previewClients) request(w http.ResponseWriter, r *http.Request, path string, req previewRow, reply func(any)) {
+func (cs previewClients) request(w http.ResponseWriter, r *http.Request, path string, req previewRow, inbounds map[int]previewRow, reply func(any)) {
 	parts := strings.Split(path, "/")
 	email := r.URL.Query().Get("email")
 	if len(parts) == 3 {
@@ -108,7 +125,9 @@ func (cs previewClients) request(w http.ResponseWriter, r *http.Request, path st
 			} else {
 				var links []string
 				for _, id := range c.ids {
-					links = append(links, c.previewLink(int(id.(float64))))
+					if row := inbounds[int(id.(float64))]; row != nil {
+						links = append(links, c.previewLink(row))
+					}
 				}
 				reply(links)
 			}

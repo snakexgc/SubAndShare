@@ -69,6 +69,16 @@ func (c config) allEdges() iter.Seq[linkEdge] {
 }
 
 func (c config) syncing(u subscriber) bool {
+	if c.Rotation != nil {
+		// During a global rotation availability is tracked per path.
+		return false
+	}
+	if len(c.DetachKeys) > 0 {
+		return u.Pending != ""
+	}
+	if change := c.PendingInbound; change != nil {
+		return slices.ContainsFunc(c.edgesFor(u), change.affects)
+	}
 	return c.LinksPending && (c.PendingProfile == "" || c.PendingProfile == u.ProfileID)
 }
 

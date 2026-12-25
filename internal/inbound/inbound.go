@@ -40,6 +40,7 @@ type Summary struct {
 	SNI              string `json:"sni,omitempty"`
 	Vision           bool   `json:"vision"`
 	Rotation         string `json:"rotation,omitempty"`
+	RotationMode     string `json:"rotationMode,omitempty"`
 	RotateMLKEM      bool   `json:"rotateMLKEM,omitempty"`
 	AutoRemark       bool   `json:"autoRemark,omitempty"`
 	members          string
@@ -93,14 +94,17 @@ func List(ctx context.Context, api API) ([]Summary, error) {
 			s.Encryption = field(settings, "encryption")
 		}
 		s.Target, s.SNI = "", ""
-		s.Rotation, s.RotateMLKEM, s.AutoRemark = "", false, false
+		s.Rotation, s.RotationMode, s.RotateMLKEM, s.AutoRemark = "", "", false, false
 		if s.Protocol == "vless" && (s.Network == "tcp" || s.Network == "raw") && s.Security == "reality" {
 			r, _ := stream["realitySettings"].(object)
 			s.Target, s.SNI = realityDestination(r)
-			s.Rotation = rotationRevision(s.Remark, settings, r)
-			s.members = memberDigest(settings)
-			s.RotateMLKEM = randomMLKEM(field(settings, "decryption"), field(settings, "encryption"))
 			s.Vision = !row.DisableFlow
+			s.RotationMode = rotationMode(settings, r)
+			if s.RotationMode != "" {
+				s.Rotation = rotationRevision(s, settings, stream)
+			}
+			s.members = memberDigest(settings)
+			s.RotateMLKEM = strings.HasPrefix(s.RotationMode, "mlkem768")
 			s.AutoRemark = s.Remark == "" || generatedRemark.MatchString(s.Remark)
 		}
 		result = append(result, s)

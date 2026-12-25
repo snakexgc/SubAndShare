@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"subandshare/internal/vless"
 )
 
 // Match the automatic remark format used by the form and the server.
@@ -23,18 +25,32 @@ func digestOf(v any) string {
 	return hex.EncodeToString(h[:])
 }
 
-// Only an opaque revision leaves the server.
-func rotationRevision(remark string, settings, r object) string {
+func rotationMode(settings, r object) string {
 	if r == nil || settings == nil {
 		return ""
 	}
-	dec, enc := field(settings, "decryption"), field(settings, "encryption")
-	if !randomMLKEM(dec, enc) && !((dec == "" || dec == "none") && (enc == "" || enc == "none")) {
+	if _, ok := r["settings"].(object); !ok && r["settings"] != nil {
 		return ""
 	}
-	client, _ := r["settings"].(object)
-	return digestOf([]any{remark, dec, enc, r["target"], r["serverNames"], r["shortIds"],
-		r["privateKey"], r["mldsa65Seed"], client["publicKey"], client["mldsa65Verify"], client["spiderX"], client["fingerprint"]})
+	for _, key := range []string{"decryption", "encryption"} {
+		if value, exists := settings[key]; exists {
+			if _, ok := value.(string); !ok {
+				return ""
+			}
+		}
+	}
+	return vless.AuthID(field(settings, "decryption"), field(settings, "encryption"))
+}
+
+// Only an opaque revision leaves the server. Include the full transport
+// (including legacy REALITY dest) but exclude counters and client identities:
+// these can legitimately change before a later read-only verification.
+func rotationRevision(s Summary, settings, stream object) string {
+	return digestOf([]any{
+		s.ID, s.NodeID, s.Protocol, s.Tag, s.Port, s.Listen, s.Enable, s.Remark,
+		s.ShareAddr, s.ShareAddrStrategy, s.ExcludeFromSub, s.Vision,
+		settings["decryption"], settings["encryption"], settings["testseed"], settings["flow"], stream,
+	})
 }
 
 func memberDigest(settings object) string {
@@ -90,10 +106,16 @@ func (k *realityKeys) fresh(settings, r object) bool {
 // A transport error after that point has an unknown outcome. The caller must
 // reconcile against panel state before deciding whether another write is safe.
 func RotateReality(ctx context.Context, api API, s Summary) (string, error) {
-	if !s.CanRotate() {
+	return RotateRealityPrepared(ctx, api, s, nil)
+}
+
+// RotateRealityPrepared records the exact expected revision immediately
+// before POST. A failed preparation leaves the panel untouched.
+func RotateRealityPrepared(ctx context.Context, api API, s Summary, beforeWrite func(expected string) error) (string, error) {
+	if !s.CanRotate() || s.RotationMode == "" {
 		return "", errors.New("入站不支持此轮换方式")
 	}
-	keys, err := generateKeys(ctx, api, s.RotateMLKEM)
+	keys, err := generateKeys(ctx, api, s.RotationMode)
 	if err != nil {
 		return "", err
 	}
@@ -102,9 +124,13 @@ func RotateReality(ctx context.Context, api API, s Summary) (string, error) {
 		return "", err
 	}
 	settings := body["settings"].(object)
+	stream := body["streamSettings"].(object)
 	if s.Tag != field(body, "tag") || fmt.Sprint(body["port"]) != strconv.Itoa(s.Port) ||
-		s.Listen != field(body, "listen") || body["enable"] != s.Enable || s.members != memberDigest(settings) ||
-		s.Rotation != rotationRevision(field(body, "remark"), settings, r) {
+		s.Listen != field(body, "listen") || body["enable"] != s.Enable || s.Remark != field(body, "remark") ||
+		s.ShareAddr != field(body, "shareAddr") || s.ShareAddrStrategy != field(body, "shareAddrStrategy") ||
+		s.ExcludeFromSub != (body["excludeFromSub"] == true) || s.Vision != (body["disableFlow"] != true) ||
+		s.RotationMode != rotationMode(settings, r) || s.members != memberDigest(settings) ||
+		s.Rotation != rotationRevision(s, settings, stream) {
 		return "", errors.New("入站或客户端已变更，请刷新后核对")
 	}
 	if !keys.fresh(settings, r) {
@@ -119,9 +145,15 @@ func RotateReality(ctx context.Context, api API, s Summary) (string, error) {
 	if err := validate(body); err != nil {
 		return "", err
 	}
-	want := rotationRevision(field(body, "remark"), settings, r)
-	if want == "" || want == s.Rotation {
+	s.Remark = field(body, "remark")
+	want := rotationRevision(s, settings, stream)
+	if want == s.Rotation || rotationMode(settings, r) != s.RotationMode {
 		return "", errors.New("无法核对轮换后的入站参数")
+	}
+	if beforeWrite != nil {
+		if err := beforeWrite(want); err != nil {
+			return "", err
+		}
 	}
 	return want, api.Do(ctx, "POST", fmt.Sprintf("/inbounds/update/%d", s.ID), body, nil)
 }

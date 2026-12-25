@@ -22,10 +22,6 @@ type userPolicy struct {
 
 type userInput struct{ userPolicy }
 
-func (p userPolicy) native(ids []int, capped bool) subscription.Input {
-	return subscription.Input{Total: p.Total, ExpiryTime: p.ExpiryTime, Enable: p.Enable && !capped, InboundIDs: ids}
-}
-
 func newRecord() subscription.Record {
 	return subscription.Record{Email: "sas_" + random(12), SubID: random(16)}
 }
@@ -61,10 +57,11 @@ func (s *server) user(ctx context.Context, c *config, action string, body []byte
 	if json.Unmarshal(body, &f) != nil {
 		return nil, errors.New("无效用户参数")
 	}
-	if c.LinksPending {
-		return nil, errors.New("请先完成链路同步")
-	}
 	idx := slices.IndexFunc(c.Users, func(u subscriber) bool { return u.ID == f.ID })
+	if c.LinksPending && (idx < 0 || !c.independentOfRotation(c.Users[idx]) ||
+		f.ProfileID != "" && f.ProfileID != c.Users[idx].ProfileID) {
+		return nil, errors.New("请先完成该用户关联的链路同步")
+	}
 	creating := action == "userSave" && f.ID == ""
 	var u subscriber
 	if creating {
@@ -107,6 +104,9 @@ func (s *server) user(ctx context.Context, c *config, action string, body []byte
 	case "userRetry":
 		if u.Pending == "" {
 			return nil, errors.New("没有待重试的任务")
+		}
+		if u.Pending == "重置" {
+			u.ResetInFlight = ""
 		}
 	case "userSave":
 		name := strings.TrimSpace(f.Name)
@@ -165,22 +165,26 @@ func (s *server) user(ctx context.Context, c *config, action string, body []byte
 	return true, nil
 }
 
+func planIdentity(b *panelBinding) {
+	next := b.Record
+	next.SubID = random(16)
+	b.NextRecord, b.NextUUID = &next, subscription.NewUUID()
+}
+
 func planRotation(u *subscriber, changeLink bool) {
 	u.Pending = "轮换"
 	if changeLink {
 		u.Key = random(24)
 	}
 	for key, b := range u.Panels {
-		next := b.Record
-		next.SubID = random(16)
-		b.NextRecord, b.NextUUID = &next, subscription.NewUUID()
+		planIdentity(&b)
 		b.Outbound = nil
 		u.Panels[key] = b
 	}
 }
 
 func (s *server) rotateUser(ctx context.Context, c *config, i int, changeLink bool) error {
-	if c.LinksPending || slices.ContainsFunc(c.Users, func(u subscriber) bool { return u.Pending != "" }) {
+	if c.LinksPending && !c.independentOfRotation(c.Users[i]) || slices.ContainsFunc(c.Users, func(u subscriber) bool { return u.Pending != "" }) {
 		return errors.New("请先完成待处理的同步任务")
 	}
 	if !c.Users[i].Desired.Enable {
@@ -208,7 +212,7 @@ func (s *server) taskError(c *config, u *subscriber, err error) error {
 	if e := s.save(*c); e != nil {
 		return e
 	}
-	return fmt.Errorf("已保留%s任务，可重试。%w", u.Pending, err)
+	return fmt.Errorf("%w%s任务。%w", errSaved, u.Pending, err)
 }
 
 func (s *server) putBinding(ctx context.Context, c *config, u *subscriber, key string, x subscription.Input) error {
@@ -249,6 +253,7 @@ func (s *server) retire(ctx context.Context, c *config, u *subscriber, key strin
 			}
 		}
 	}
+	carried := u.Carried
 	if !deleting && b.Closing == nil {
 		v, err := subscription.Get(ctx, p, b.Record)
 		if errors.Is(err, panel.ErrNotFound) && b.Creating {
@@ -269,17 +274,20 @@ func (s *server) retire(ctx context.Context, c *config, u *subscriber, key strin
 			}
 		}
 		b.Closing = &counter{v.Up, v.Down}
+		if !u.addUsage(&carried, key, *b.Closing) {
+			return errors.New("流量计数异常")
+		}
 		u.Panels[key] = b
 		if err = s.save(*c); err != nil {
 			return err
 		}
+	} else if !deleting && !u.addUsage(&carried, key, *b.Closing) {
+		return errors.New("流量计数异常")
 	}
 	if err = subscription.Delete(ctx, p, b.Record); err != nil {
 		return err
 	}
-	if !deleting && !u.addUsage(&u.Carried, key, *b.Closing) {
-		return errors.New("流量计数异常")
-	}
+	u.Carried = carried
 	delete(u.Panels, key)
 	return s.save(*c)
 }

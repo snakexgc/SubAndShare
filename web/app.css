@@ -63,11 +63,9 @@ nav small{margin-left:auto;font-size:12px}
 .rotation-list>div{display:flex;gap:12px;align-items:center;justify-content:space-between;padding:12px 1px;border-top:1px solid var(--border)}
 .rotation-list>div>div{overflow-wrap:anywhere;min-width:0}
 .rotation-list .tag{white-space:nowrap;flex:none}
-.rotation-list .failed{color:var(--danger);background:#fff1f2}
+.rotation-list:empty{display:none}
 .rotation-note{margin-bottom:0}
 .rotation-lead{line-height:1.75}
-.rotation-actions{flex-wrap:wrap}
-.rotation-actions button{padding-inline:12px}
 .overview{display:flex;align-items:center;gap:clamp(12px,2vw,40px);background:linear-gradient(108deg,#222653 0%,#313375 57%,#4742b9);position:relative;color:white;padding:28px clamp(20px,2.4vw,40px);min-height:150px;border-radius:16px;overflow:hidden;margin-bottom:24px;box-shadow:0 3px 7px #3339820d}
 .overview:before,.cover:before{content:'';position:absolute;inset:0;pointer-events:none;background-image:radial-gradient(#dddfff49 1px,transparent 1px);background-size:16px 16px;mask-image:linear-gradient(112deg, transparent 48%,#000)}
 .overview>*{position:relative}
@@ -97,6 +95,31 @@ td .muted{font-size:12px;margin-top:3px}
 td .hint{white-space:normal;max-width:160px}
 button.server-count{min-width:44px;justify-content:flex-start;margin-left:-5px;gap:4px}
 .server-count .glyph{width:14px;height:14px}
+.server-traffic{font-variant-numeric:tabular-nums}
+.server-traffic .muted{display:flex;flex-wrap:wrap;gap:0 12px}
+.server-traffic .muted span{white-space:nowrap}
+#fleet+.hint{margin-top:12px}
+#fleet td .server-actions{display:grid;grid-template-columns:1fr repeat(3,auto);gap:3px}
+.server-controls{grid-column:1/-1;display:flex;align-items:center;justify-content:space-between;gap:8px}
+.server-controls .link{gap:5px;font-size:12px;color:var(--muted)}
+.server-controls .glyph{width:16px;height:16px}
+.server-controls [data-action=machineReset]{color:var(--danger);background:#fff3f4;padding-inline:8px}
+.server-controls [data-action=machineReset]:hover{color:#982938;background:#ffe3e6}
+.reset-form h2,.server-reset,.reset-form .dialog-error{overflow-wrap:anywhere}
+.reset-form h2,.server-reset bdi{white-space:pre-wrap}
+.server-reset{line-height:1.7}
+.reset-warning{padding:12px 14px;border-radius:10px;color:#a32638;background:#fff1f2}
+.reset-heading{display:flex;align-items:center;justify-content:space-between;gap:4px 12px;flex-wrap:wrap;margin:12px 0 6px}
+.reset-heading .link{margin-left:auto}
+.reset-counts{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:1px;margin:0;background:var(--border);border:1px solid var(--border);border-radius:10px;overflow:hidden}
+.reset-counts div{padding:9px 12px;background:#f9fafe}
+.reset-counts dt{font-size:12px;color:var(--muted)}
+.reset-counts dd{font-size:17px;font-weight:650;margin:0}
+.server-reset ul{padding-left:19px;margin:15px 0}
+.server-reset li+li{margin-top:5px}
+.server-reset label bdi{color:var(--danger);font-weight:650}
+.server-reset input:disabled{background:var(--bg)}
+.reset-form .danger:disabled{background:#aa5560}
 #ib-overview,#ob-overview,#rt-overview{display:flex;align-items:center;gap:12px;margin-left:auto}
 :is(#ib-browser,#ob-browser,#rt-browser,#users-table) select[name=server]{max-width:260px}
 .ib-parent th{padding:0 18px 0 14px;background:#f4f5fc;text-align:left;white-space:normal}
@@ -177,6 +200,8 @@ progress::-webkit-progress-value{background:var(--accent)}
 .starter span:nth-child(3){width:62px;height:62px;background:var(--accent);border:0;color:white;box-shadow:0 6px 16px #514adc32}
 .starter .glyph{height:24px;width:24px}
 .notice{padding:14px 17px;margin:16px 0;background:#edefff;border-radius:10px;line-height:1.7;color:#494695;font-size:13px;overflow-wrap:anywhere}
+.sync-notice{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.sync-notice>div{flex:1 1 260px;min-width:0}
 .warn{background:#fff4e1;color:var(--amber)}
 .plan{justify-content:space-between;flex-wrap:wrap}
 .settings>div{display:flex;gap:20px;align-items:flex-start;padding:25px}
@@ -240,6 +265,18 @@ details[open]>summary{margin-bottom:6px}
 .login button{margin-top:6px}
 .rotating svg{animation:spin .85s infinite linear}
 @keyframes spin{to{transform:rotate(360deg)}}
+@media(min-width:701px) and (max-width:1320px){
+#fleet :is(td,th){padding-inline:7px}
+#fleet :is(td,th):first-child{padding-left:14px}
+#fleet :is(td,th):last-child{padding-right:14px}
+#fleet .identity>div{white-space:normal;overflow-wrap:anywhere}
+#fleet .server-traffic small{display:block}
+}
+@media(min-width:701px) and (max-width:1150px){
+#fleet .identity .tile{display:none}
+#fleet .ms{display:block;margin-left:0}
+#fleet .server-actions>.icon{width:32px}
+}
 @media(max-width:1150px){
 .layout{grid-template-columns:184px minmax(0,1fr)}aside{padding:0 9px}aside .brand{font-size:17px;gap:6px}
 .metric{min-width:75px}
@@ -310,6 +347,9 @@ nav{justify-content:space-between;gap:2px;padding-bottom:10px}nav a{padding:0 8p
 #fleet td:nth-child(3)::before{content:"本地入站"}
 #fleet td:nth-child(4)::before{content:"授权用户"}
 #fleet td:nth-child(5)::before{content:"面板版本"}
+#fleet .server-traffic{grid-column:1/-1}
+#fleet .server-traffic::before{display:inline;margin-right:10px;content:"本月流量"}
+#fleet .server-traffic strong{display:inline}
 #ib-browser td:nth-child(2)::before{content:"协议 / 传输"}
 #ib-browser td:nth-child(3)::before{content:"端口"}
 #ib-browser td:nth-child(4)::before{content:"客户端"}
@@ -327,7 +367,15 @@ nav{justify-content:space-between;gap:2px;padding-bottom:10px}nav a{padding:0 8p
 .table-wrap .actions [data-action="remove"],.table-wrap .actions [aria-label^="删除"]{color:var(--danger)}
 .table-wrap .icon::after{content:attr(title)}
 .table-wrap :is([data-action="edit"],[data-action="ib-edit"],[data-action="userEdit"])::after{content:"编辑"}
-#fleet [data-action="remove"]::after{content:"移除"}
+#fleet td .server-actions{grid-template-columns:repeat(4,minmax(0,1fr))}
+#fleet td .server-actions>.icon{width:auto}
+#fleet .server-controls button{min-width:0;min-height:42px;flex-direction:row}
+#fleet .server-controls [data-action=remove]{color:var(--muted)}
+.reset-counts{grid-template-columns:repeat(2,minmax(0,1fr))}
+.reset-counts div{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:6px 8px}
+.reset-counts dd{font-size:15px}
+.reset-form h2{font-size:16px}
+.reset-form footer button{padding-inline:6px}
 #users-table [data-action="userRotate"]::after{content:"换链接"}
 .table-wrap [aria-label^="删除"]::after{content:"删除"}
 input,select{font-size:16px}input[type=search],.toolbar select{font-size:14px}

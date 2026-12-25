@@ -217,6 +217,8 @@ func TestRelayForward(t *testing.T) {
 		}
 	}
 	client := forwardClient(t, link)
+	s.pollServerTraffic(t.Context(), c)
+	c = recoveryConfig(t, s)
 	transfer(client)
 	t.Log("verified A-only subscription via Xray client, HTTP peer B, 64 KiB upload and 256 KiB download")
 	// The native Xray traffic job runs every five seconds. Only read the raw
@@ -234,6 +236,15 @@ func TestRelayForward(t *testing.T) {
 				t.Fatal("double billing did not match raw entry counters", err)
 			}
 			t.Logf("raw Xray bytes A %d/%d, B %d/%d; subscriber %d/%d", entry.Up, entry.Down, exit.Up, exit.Down, me.Up, me.Down)
+			s.pollServerTraffic(t.Context(), c)
+			c = recoveryConfig(t, s)
+			for _, m := range c.Machines {
+				stats := m.Traffic
+				if stats == nil || stats.Month != monthNow() || stats.Used.Up < int64(len(upload)) || stats.Used.Down < int64(len(download)) {
+					t.Fatal("monthly inbound samples did not track real transfer", m.Name, stats)
+				}
+				t.Logf("server %s monthly bytes %d/%d", m.Name, stats.Used.Up, stats.Used.Down)
+			}
 			if o, err := s.portalSnapshot(t.Context(), c, other); err != nil || o.Up != 0 || o.Down != 0 {
 				t.Fatal("traffic leaked to the other account", err)
 			}
@@ -275,11 +286,17 @@ func TestRelayForward(t *testing.T) {
 				}
 				items = append(items, rotationItem{MachineID: p.machine.ID, ID: rows[0].ID, Version: rows[0].Rotation})
 			}
-			type oldIdentity struct{ key, entry, hop, entrySub, hopSub string }
+			type oldIdentity struct {
+				key, entry, hop        string
+				entryRecord, hopRecord subscription.Record
+			}
+			identity := func(member subscriber) oldIdentity {
+				entry, hop := member.Panels[e.ID], member.Panels[e.hop()]
+				return oldIdentity{member.Key, entry.UUID, hop.UUID, entry.Record, hop.Record}
+			}
 			old := map[string]oldIdentity{}
 			for _, member := range c.Users {
-				entry, hop := member.Panels[e.ID], member.Panels[e.hop()]
-				old[member.ID] = oldIdentity{member.Key, entry.UUID, hop.UUID, entry.Record.SubID, hop.Record.SubID}
+				old[member.ID] = identity(member)
 			}
 			var report rotationReport
 			labManage(t, s, &c, "inboundRotate", rotationRequest{Items: items}, &report)
@@ -292,15 +309,106 @@ func TestRelayForward(t *testing.T) {
 				}
 			}
 			for _, member := range c.Users {
-				prior := old[member.ID]
-				entry, hop := member.Panels[e.ID], member.Panels[e.hop()]
-				if member.Key != prior.key || entry.UUID == prior.entry || hop.UUID == prior.hop || entry.Record.SubID == prior.entrySub || hop.Record.SubID == prior.hopSub {
+				prior, current := old[member.ID], identity(member)
+				if current.key != prior.key || current.entry == prior.entry || current.hop == prior.hop || current.entryRecord.SubID == prior.entryRecord.SubID || current.hopRecord.SubID == prior.hopRecord.SubID {
 					t.Fatal("global rotation missed a path or changed its subscription URL")
 				}
+				old[member.ID] = current
 			}
 			checkLabListeners(t, []*labPanel{a, b})
-			transfer(forwardClient(t, getLink(c.Users[0])))
+			rotatedClient := forwardClient(t, getLink(c.Users[0]))
+			transfer(rotatedClient)
 			t.Log("verified new inbound cryptographic material and all user UUIDs, retained subscription URLs, real transfer after global rotation")
+
+			// Replay the original request, then submit the same stale revisions
+			// with a different request ID. Neither may revoke the new client.
+			for _, batch := range []string{report.Batch, random(16)} {
+				var replay rotationReport
+				labManage(t, s, &c, "inboundRotate", rotationRequest{Items: items, Batch: batch}, &replay)
+				if !replay.Done || replay.UsersPending {
+					t.Fatal("duplicate rotation queued additional work")
+				}
+				for _, member := range c.Users {
+					if identity(member) != old[member.ID] {
+						t.Fatal("duplicate rotation changed an entry or transit identity")
+					}
+				}
+			}
+			transfer(rotatedClient)
+			t.Log("verified replay and stale preview preserved all identities and the same Xray client")
+
+			changePort := func(p *labPanel, port int) {
+				t.Helper()
+				labManage(t, s, &c, "inboundGet", p.ref(), &p.input)
+				p.input.Port = port
+				labManage(t, s, &c, "inboundUpdate", jsonObj{"machineId": p.machine.ID, "id": p.row.ID, "input": p.input}, nil)
+				p.reload(t)
+				checkLabListeners(t, []*labPanel{a, b})
+			}
+			// Moving B must refresh A's per-user outbounds without a
+			// separate sync or a client reload.
+			changePort(b, 28442)
+			transfer(rotatedClient)
+			fresh, err := s.load()
+			if err != nil || fresh.hasPending() || fresh.PendingInbound != nil || len(fresh.Users) != len(old) {
+				t.Fatal("transit edit left incomplete work")
+			}
+			for _, member := range fresh.Users {
+				if identity(member) != old[member.ID] {
+					t.Fatal("transit edit changed a subscription or client credentials")
+				}
+				settings, _ := member.Panels[e.hop()].Outbound["settings"].(jsonObj)
+				if settings["port"] != float64(b.input.Port) {
+					t.Fatal("entry outbound still uses the old transit port")
+				}
+				_ = getLink(member)
+			}
+			t.Log("verified live forwarding with the existing client after a transit port change, with both users' credentials preserved")
+			// Moving A must publish the new port at the same subscription
+			// URL. Import it immediately, without syncing the graph.
+			changePort(a, 28443)
+			for _, member := range fresh.Users {
+				link := getLink(member)
+				if target, ok := parseTarget(link); !ok || target.port != a.input.Port {
+					t.Fatal("subscription retained the previous entry port")
+				}
+				transfer(forwardClient(t, link))
+			}
+			t.Log("verified both original subscriptions and traffic through the new entry port")
+			// Move the live relay from 2x to 0.5x. At the same raw usage
+			// the charged amount must be unchanged across the edit.
+			e.Multiplier = 50
+			applyGraph(t, s, &c, []linkEdge{e})
+			c = recoveryConfig(t, s)
+			changed := c.Users[0]
+			binding := changed.Panels[e.ID]
+			cp := binding.Checkpoint
+			if cp == nil || cp.Charged.Up != 2*cp.Raw.Up || cp.Charged.Down != 2*cp.Raw.Down || identity(changed) != old[changed.ID] {
+				t.Fatal("rate change altered identity or historical charge")
+			}
+			transfer(forwardClient(t, getLink(changed)))
+			for until := time.Now().Add(20 * time.Second); ; time.Sleep(300 * time.Millisecond) {
+				v, err := subscription.Get(t.Context(), a.api, binding.Record)
+				if err != nil || time.Now().After(until) {
+					t.Fatal("missing traffic after rate change", err)
+				}
+				delta := v.Up + v.Down - cp.Raw.Up - cp.Raw.Down
+				if delta < int64(len(upload)+len(download)) {
+					continue
+				}
+				view, err := s.portalSnapshot(t.Context(), c, changed)
+				if err != nil || view.Up+view.Down != cp.Charged.Up+cp.Charged.Down+delta/2 || view.Nodes[0].Multiplier != 50 {
+					t.Fatal("discounted relay traffic did not match entry counters", err)
+				}
+				t.Logf("verified custom 0.5x charging on %d new bytes with prior 2x charge preserved", delta)
+				break
+			}
+			checkLabServerReset(t, s, &c, b)
+			a.reload(t)
+			if len(a.row.Settings.Clients) != 0 || len(c.Users[0].Panels) != 0 || c.Users[0].Carried.Up+c.Users[0].Carried.Down == 0 {
+				t.Fatal("reset left a stale peer client or lost usage")
+			}
+			checkLabListeners(t, []*labPanel{a})
 			return
 		}
 		if time.Now().After(deadline) {

@@ -10,31 +10,41 @@ import (
 )
 
 func trafficSize(n int64) string {
-	units := [...]string{"B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"}
-	size, i := float64(n), 0
-	for size >= 1024 && i < len(units)-1 {
-		size /= 1024
-		i++
+	size, unit := float64(n)/(1<<30), "G"
+	// Keep small non-zero counters visible when one decimal would show 0G.
+	if n > 0 && size < 0.05 {
+		switch {
+		case n >= 1<<20:
+			size, unit = float64(n)/(1<<20), "M"
+		case n >= 1<<10:
+			size, unit = float64(n)/(1<<10), "K"
+		default:
+			size, unit = float64(n), "B"
+		}
 	}
-	value := strconv.FormatFloat(size, 'f', 2, 64)
-	return strings.TrimSuffix(strings.TrimRight(value, "0"), ".") + " " + units[i]
+	return strings.TrimSuffix(strconv.FormatFloat(size, 'f', 1, 64), ".0") + unit
 }
 
 // This entry is only a label for subscription clients. It never shares a
 // subscriber's credentials or points at a real server.
-func usageNode(u subscriber, view portalData) string {
-	used := "待统计"
-	if u.Month == monthNow() {
-		used = trafficSize(max(0, view.Up+view.Down-u.MonthBase))
-	}
-	remaining := "不限"
+func usageNode(view portalData) string {
+	// Use the same quota period as Subscription-Userinfo and the portal.
+	used := trafficSize(view.Up + view.Down)
+	remaining, total := "不限", "不限"
 	if view.Total > 0 {
 		remaining = trafficSize(view.Remaining)
+		total = trafficSize(view.Total)
+		if view.UsagePending {
+			remaining = "待核对"
+		}
+	}
+	if view.UsagePending {
+		used += "（部分待核对）"
 	}
 	link := url.URL{
 		Scheme: "vless", User: url.User("00000000-0000-4000-8000-000000000000"),
 		Host: "usage.invalid:1", RawQuery: "encryption=none&security=none&type=tcp",
-		Fragment: "本月已用 " + used + " · 剩余 " + remaining,
+		Fragment: "剩余流量:" + remaining + " · 已使用:" + used + " · 总流量:" + total,
 	}
 	return link.String()
 }
