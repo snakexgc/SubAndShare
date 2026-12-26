@@ -19,6 +19,7 @@ import (
 func (s *server) portalRoutes(mux *http.ServeMux) {
 	for route, file := range map[string]string{
 		"{$}": "portal/index.html", "portal.js": "portal/portal.js", "portal.css": "portal/portal.css",
+		"tutorial": "portal/index.html", "tutorial.js": "portal/tutorial.js", "tutorial.css": "portal/tutorial.css",
 		"logo.svg": "logo.svg", "mesh.svg": "mesh.svg",
 	} {
 		mux.HandleFunc("GET /portal/"+route, func(w http.ResponseWriter, r *http.Request) {

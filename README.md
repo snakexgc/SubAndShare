@@ -52,6 +52,51 @@ SubAndShare 是一个用 Go 编写的多服务器订阅管理服务，Web 界面
 
 同一浏览器在本站同时登录一个账号。切换账号后旧会话失效。会话最长 12 小时，服务重启后需重新登录。
 
+## 使用教程与软件下载
+
+在数据目录的 `tutorials/平台名/软件名.md` 写教程，每个非空 Markdown 文件对应一个教程标签。使用默认目录或仓库的 Docker Compose 时，直接编辑宿主机上的 `./data/tutorials/`。如果启动时指定了 `-data`，请在该目录下创建 `tutorials`。
+
+```text
+data/tutorials/
+├── Windows/
+│   ├── v2rayN.md
+│   └── images/
+│       └── import.png
+└── Android/
+    └── v2rayNG.md
+```
+
+只建其中一篇也可以。保存后刷新用户中心，登录用户即可在「节点管理」旁看到「使用教程」，地址为 `/portal/tutorial`。新增、修改、删除教程均无需重启。把 `v2rayN.md` 改名为 `v2rayN.draft.md` 可暂时隐藏这篇教程和下载按钮。没有已发布的教程时，用户中心隐藏入口。
+
+- `Windows/v2rayN.md` 自动提供 Windows x64 的 `v2rayN-windows-64.zip`。平台名也可写成 `Win`。
+- `Android/v2rayNG.md` 自动提供 Android ARM64 的 `v2rayNG_{version}-fdroid_arm64-v8a.apk`。这两个预设的匹配均忽略平台名和软件名的大小写。
+- 正文使用 UTF-8，单篇最多 256 KiB。支持标题、列表、表格、代码块和链接。将截图放在同平台的 `images/` 下，在正文写 `![导入订阅](images/import.png)`。仅提供正文引用的本地 PNG、JPEG、WebP 和 GIF 图片，单张最多 5 MiB。原始 HTML 不会执行。
+- 平台、软件和图片名称以字母、汉字或数字开头，可以使用空格、点、下划线、圆括号、加号和连字符。请使用小写 `.md` 和 `.json` 扩展名。备份时请同时保留 `tutorials/`，这些文件独立于数据库。
+
+### 为其他软件配置下载
+
+创建任意平台目录或在已有平台内增加一篇教程即可。例如添加 `Windows/示例客户端.md`，再在同目录创建 `示例客户端.json`。以下两种配置任选一种，`label` 是可选的下载说明。
+
+要自动匹配 GitHub 最新版本，填写公开仓库和附件名模板。假设标签是 `v1.2.3`，`{tag}` 会替换成 `v1.2.3`，`{version}` 会替换成 `1.2.3`。文件名固定时可直接写文件名。
+
+```json
+{"repo":"owner/repo","asset":"client-{version}-windows-x64.zip","label":"x64 · ZIP"}
+```
+
+如果软件提供长期有效的下载地址，也可以直接填写 HTTP 或 HTTPS 链接。
+
+```json
+{"url":"https://example.org/client.zip","label":"x64 · ZIP"}
+```
+
+同名 JSON 会覆盖内置预设。其他软件没有 JSON 时仅显示教程，缺失或无效的下载配置不会阻止阅读。所有指向 `github.com` 的下载按钮会自动加上 `https://github.snakexgc.com/` 前缀，其他域名保持原样。
+
+### 版本更新频率
+
+**每个 GitHub 仓库每 12 小时最多查询一次。** 服务启动时和运行期间每分钟检查本地目录，只为新增或到期的仓库发起后台查询。多个软件共用同一仓库时只查一次。用户打开或刷新页面只读取本机缓存。新加的仓库通常在一分钟内开始首次检查。
+
+服务在最近 5 条发布记录中按发布时间查找包含指定附件的最新版本，包括预发布版，排除草稿。检查时间和发布记录保存在数据目录的 `tutorial-downloads.json`，重启沿用。查询失败也要等 12 小时再查，期间使用上一次成功的结果。两款预设尚无可用缓存时分别提供 8.0.6 和 2.4.9 作为备用版本，并在页面提示。自定义软件没有匹配版本时显示「暂无下载」。
+
 ## 流量与到期时间
 
 每个用户有一份共享总流量，单位为 GiB，填 0 表示不限。各节点按入口上传与下载之和乘以[节点倍率](#链路规则)扣减。默认本机节点 1 倍、跨服务器节点 2 倍。例如额度为 100 GiB，在 2 倍节点使用 20 GiB，另在 0.5 倍节点使用 30 GiB 后，剩余 45 GiB。到期时间按浏览器本地时间输入，留空表示永久。启用用户时到期时间必须在未来。各面板收到相同的到期时间，重置流量不会续期。
@@ -198,7 +243,7 @@ SAS_PORT=8650
 TZ=Asia/Shanghai
 ```
 
-默认仅在本机的 8650 端口开放，月度重置时区为 UTC。如需固定版本，可在 `.env` 设置 `SAS_IMAGE=ghcr.io/snakexgc/subandshare:v1.4.2`。
+默认仅在本机的 8650 端口开放，月度重置时区为 UTC。如需固定版本，可在 `.env` 设置 `SAS_IMAGE=ghcr.io/snakexgc/subandshare:v1.5.0`。
 
 **更新服务**时在部署目录运行以下命令。第一步拉取镜像，第二步让容器使用新镜像。无需每次重新下载 Compose 文件。
 
@@ -281,14 +326,14 @@ go test -race ./...
 - [release.yml](.github/workflows/release.yml) 编译对应 tag 的 Windows、Linux AMD64 和 ARM64 发行包，上传到同名 GitHub Release，并附带 Compose 部署文件和 SHA-256 校验和。
 - [docker.yml](.github/workflows/docker.yml) 每次推送 Git 标签时构建 Linux AMD64 和 ARM64 镜像，给同一份镜像同时打上 `ghcr.io/snakexgc/subandshare:<tag>` 和 `ghcr.io/snakexgc/subandshare:latest` 两个标签。预发布版本和补发的旧版本也会更新 `latest`。
 
-例如，发布 `v1.4.2` 版本时，在已提交代码的 Git 仓库中执行以下命令。
+例如，发布 `v1.5.0` 版本时，在已提交代码的 Git 仓库中执行以下命令。
 
 ```sh
-git tag -a v1.4.2 -m "Release v1.4.2"
-git push origin v1.4.2
+git tag -a v1.5.0 -m "Release v1.5.0"
+git push origin v1.5.0
 ```
 
-Git tag 同时用作 Docker 镜像 tag，请使用 `v1.4.2` 等合法的 OCI 镜像标签。两个工作流使用 GitHub Actions 提供的 `GITHUB_TOKEN` 发布。
+Git tag 同时用作 Docker 镜像 tag，请使用 `v1.5.0` 等合法的 OCI 镜像标签。两个工作流使用 GitHub Actions 提供的 `GITHUB_TOKEN` 发布。
 
 ### 双面板联调
 

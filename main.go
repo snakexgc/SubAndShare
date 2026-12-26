@@ -43,6 +43,7 @@ type server struct {
 	shareSlots    chan struct{}
 	syncRequested chan struct{}
 	resetProgress atomic.Pointer[resetProgress]
+	downloads     tutorialDownloads
 }
 
 func newServer(v *vault) *server {
@@ -94,7 +95,8 @@ func (s *server) api(w http.ResponseWriter, r *http.Request) {
 	// Only authentication and the subscriber's limited view are available
 	// without an administrator session. Never trust a client-supplied role.
 	switch action {
-	case "auth", "setup", "login", "logout", "inviteCheck", "register", "member/me", "member/password", "member/rotate":
+	case "auth", "setup", "login", "logout", "inviteCheck", "register", "member/me", "member/password", "member/rotate",
+		"member/tutorial", "member/tutorialRead", "member/downloads":
 		s.accountAPI(w, r, action)
 		return
 	}
@@ -291,6 +293,7 @@ func (s *server) handler() http.Handler {
 		http.ServeFileFS(w, r, assets, "web/index.html")
 	})
 	s.portalRoutes(mux)
+	mux.HandleFunc("GET /api/tutorial-images/{platform}/{app}/{image}", s.tutorialImage)
 	mux.Handle("POST /api/{action...}", http.NewCrossOriginProtection().Handler(http.HandlerFunc(s.api)))
 	web, _ := fs.Sub(assets, "web")
 	mux.Handle("GET /", http.FileServerFS(web))
@@ -322,9 +325,11 @@ func run() error {
 	s := newServer(v)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	finished := make(chan struct{})
-	go func() { defer close(finished); s.monitor(ctx) }()
-	defer func() { stop(); <-finished }()
+	s.downloads.load(*dir)
+	var workers sync.WaitGroup
+	workers.Go(func() { s.monitor(ctx) })
+	workers.Go(func() { s.monitorTutorialDownloads(ctx) })
+	defer func() { stop(); workers.Wait() }()
 	srv := &http.Server{Addr: *addr, Handler: s.handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 150 * time.Second, IdleTimeout: time.Minute}
 	log.Printf("SubAndShare  http://%s", *addr)
 	errs := make(chan error, 1)

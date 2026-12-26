@@ -17,6 +17,7 @@ func (s *server) accountAPI(w http.ResponseWriter, r *http.Request, action strin
 	var registration registrationInput
 	var check struct{ Token string }
 	var change passwordChange
+	var tutorial struct{ ID string }
 	var dst any = &struct{}{}
 	switch action {
 	case "login", "setup":
@@ -27,6 +28,8 @@ func (s *server) accountAPI(w http.ResponseWriter, r *http.Request, action strin
 		dst = &registration
 	case "member/password":
 		dst = &change
+	case "member/tutorialRead":
+		dst = &tutorial
 	}
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
 	dec.DisallowUnknownFields()
@@ -39,6 +42,8 @@ func (s *server) accountAPI(w http.ResponseWriter, r *http.Request, action strin
 		s.auth.logout(w, r)
 	case "member/me":
 		s.portalMe(w, r)
+	case "member/tutorial", "member/tutorialRead", "member/downloads":
+		s.readTutorial(w, r, action, tutorial.ID)
 	case "member/rotate", "member/password":
 		s.personalAction(w, r, action, change)
 	case "auth":

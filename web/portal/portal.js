@@ -1,4 +1,7 @@
+import {showTutorial} from './tutorial.js'
+
 const $ = selector => document.querySelector(selector)
+const tutorial = location.pathname === '/portal/tutorial'
 const meter = $('progress')
 const clock = new Intl.DateTimeFormat('zh-CN', {timeStyle: 'medium', hour12: false})
 const date = new Intl.DateTimeFormat('zh-CN', {
@@ -82,6 +85,7 @@ function clearAccount() {
   $('#who').textContent = ''
   $('#who').removeAttribute('title')
   $('#account').hidden = $('#admin').hidden = true
+  $('#guide article').replaceChildren()
   for (const dialog of document.querySelectorAll('dialog')) {
     dialog.close()
     dialog.querySelector('form')?.reset()
@@ -331,7 +335,22 @@ async function refresh(rotated = false, waiting = false) {
   }
 }
 
-$('#refresh').onclick = () => retryRead ? retryRead() : refresh()
+let catalogRevision = 0
+async function refreshTutorialNav() {
+  const id = ++catalogRevision
+  try {
+    const {tutorials} = await api('/api/member/tutorial')
+    if (id === catalogRevision && !$('#account').hidden) $('.portal-nav').hidden = !tutorials.length
+  } catch {
+    // A tutorial directory error must not interfere with the subscription.
+  }
+}
+
+$('#refresh').onclick = () => {
+  refreshTutorialNav()
+  if (retryRead) retryRead()
+  else refresh()
+}
 $('#logout').onclick = async () => {
   const id = ++revision
   stopPolling()
@@ -365,13 +384,27 @@ $('#copy').onclick = async () => {
 }
 
 async function start() {
-  if (location.hash || location.search) history.replaceState(null, '', location.pathname)
+  const section = tutorial ? location.hash : ''
+  if (location.hash !== section || location.search) history.replaceState(null, '', location.pathname + section)
+  $(tutorial ? '#nav-guide' : '#nav-nodes').setAttribute('aria-current', 'page')
+  if (tutorial) {
+    document.title = '使用教程 · SubAndShare'
+    $('#loading').textContent = '正在读取教程…'
+    $('#node-heading').hidden = true
+    $('#guide').hidden = false
+  }
   const id = ++revision
   try {
     const auth = await api('/api/auth')
     if (id !== revision) return
     if (!auth.logged || (auth.role !== 'user' && auth.role !== 'admin')) return goToLogin()
     showAccount(auth)
+    if (tutorial) {
+      $('.portal-nav').hidden = false
+      showTutorial(api, () => !$('#account').hidden, goToLogin)
+      return
+    }
+    refreshTutorialNav()
     refresh()
   } catch (error) {
     if (id !== revision) return
@@ -383,7 +416,7 @@ async function start() {
 // Drop stale links and grants in other tabs without sharing any account data.
 if (sessions) sessions.onmessage = ({data}) => {
   if (data === 'changed') goToLogin()
-  if (data === 'link-changed' && !$('#account').hidden && !$('#logout').disabled) {
+  if (!tutorial && data === 'link-changed' && !$('#account').hidden && !$('#logout').disabled) {
     $('#rotate-dialog').close()
     clearDetails()
     refresh(true)
