@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -205,9 +206,18 @@ func (s *server) state(ctx context.Context, c config) jsonObj {
 	machines := make([]jsonObj, len(c.Machines))
 	catalogs := make([][]inbound.Summary, len(c.Machines))
 	stats := make([]map[string]clientRow, len(c.Machines))
+	needClients := make(map[string]bool)
+	for _, u := range c.Users {
+		for _, b := range u.Panels {
+			needClients[b.MachineID] = true
+		}
+	}
 	var wg sync.WaitGroup
+	slots := make(chan struct{}, 8)
 	for i, m := range c.Machines {
+		slots <- struct{}{}
 		wg.Go(func() {
+			defer func() { <-slots }()
 			mode := "password"
 			if m.Config.Token != "" {
 				mode = "token"
@@ -229,19 +239,17 @@ func (s *server) state(ctx context.Context, c config) jsonObj {
 			}
 			row["latency"] = time.Since(start).Milliseconds()
 			row["version"], row["xray"], row["online"] = st.Version, st.Xray.State, true
+			// After GUID validation, neither read depends on the other.
+			// Only this goroutine writes the display row.
+			var reads sync.WaitGroup
+			var clientErr error
+			if needClients[m.ID] {
+				reads.Go(func() { stats[i], clientErr = clientRows(sub, p) })
+			}
 			catalogs[i] = readInbounds(sub, p, row)
-			if slices.ContainsFunc(c.Users, func(u subscriber) bool {
-				for _, b := range u.Panels {
-					if b.MachineID == m.ID {
-						return true
-					}
-				}
-				return false
-			}) {
-				stats[i], err = clientRows(sub, p)
-				if err != nil {
-					row["clientError"] = err.Error()
-				}
+			reads.Wait()
+			if clientErr != nil {
+				row["clientError"] = clientErr.Error()
 			}
 		})
 	}
@@ -256,53 +264,99 @@ func (s *server) state(ctx context.Context, c config) jsonObj {
 			}
 		}
 	}
-	users := []jsonObj{}
-	for _, u := range c.Users {
-		usage := u.Carried
-		grants := []inboundRef{}
-		edges := c.edgesFor(u)
-		for _, e := range edges {
+	// Users sharing a profile also share its ordered, unique entry list.
+	grants := make(map[string][]inboundRef, len(c.Profiles))
+	nodeCounts := make(map[string]int, len(c.Profiles))
+	for _, p := range c.Profiles {
+		seen := make(map[inboundRef]bool, len(p.Edges))
+		grants[p.ID] = []inboundRef{}
+		nodeCounts[p.ID] = len(p.Edges)
+		for _, e := range p.Edges {
 			r := inboundRef{e.MachineID, e.InboundID}
-			if !slices.Contains(grants, r) {
-				grants = append(grants, r)
+			if !seen[r] {
+				seen[r] = true
+				grants[p.ID] = append(grants[p.ID], r)
 			}
 		}
-		var unavailable []string
-		for i, m := range c.Machines {
-			for key, b := range u.Panels {
-				if b.MachineID != m.ID {
-					continue
-				}
-				r, ok := stats[i][b.Record.Email]
-				if ok && !b.Transit && r.SubID == b.Record.SubID && r.Traffic != nil && r.Traffic.Up >= 0 && r.Traffic.Down >= 0 {
-					s.rememberUsage(b.Record, *r.Traffic)
-				}
-				if !ok || r.SubID != b.Record.SubID || r.Traffic == nil || !u.addUsage(&usage, key, *r.Traffic) {
-					unavailable = append(unavailable, m.Name)
-				}
+	}
+	byID := make(map[string]int, len(c.Machines))
+	for i, m := range c.Machines {
+		byID[m.ID] = i
+	}
+	users := make([]jsonObj, 0, len(c.Users))
+	for _, u := range c.Users {
+		usage := u.Carried
+		var unavailable []int
+		for key, b := range u.Panels {
+			i, known := byID[b.MachineID]
+			if !known {
+				continue
+			}
+			r, ok := stats[i][b.Record.Email]
+			if ok && !b.Transit && r.SubID == b.Record.SubID && r.Traffic != nil && r.Traffic.Up >= 0 && r.Traffic.Down >= 0 {
+				s.rememberUsage(b.Record, *r.Traffic)
+			}
+			if !ok || r.SubID != b.Record.SubID || r.Traffic == nil || !u.addUsage(&usage, key, *r.Traffic) {
+				unavailable = append(unavailable, i)
 			}
 		}
 		issue := u.LastError
 		if len(unavailable) > 0 && issue == "" {
-			issue = "无法核对用量 · " + strings.Join(unavailable, "、")
+			slices.Sort(unavailable)
+			names := make([]string, len(unavailable))
+			for j, i := range unavailable {
+				names[j] = c.Machines[i].Name
+			}
+			issue = "无法核对用量 · " + strings.Join(names, "、")
 		}
 		x := u.Desired
 		users = append(users, jsonObj{"id": u.ID, "name": u.Name, "enable": x.Enable, "monthly": x.Monthly,
-			"total": x.Total, "expiryTime": x.ExpiryTime, "grants": grants, "profileId": u.ProfileID, "nodeCount": len(edges), "up": usage.Up, "down": usage.Down,
+			"total": x.Total, "expiryTime": x.ExpiryTime, "grants": grants[u.ProfileID], "profileId": u.ProfileID, "nodeCount": nodeCounts[u.ProfileID], "up": usage.Up, "down": usage.Down,
 			"link": c.subscriptionURL(u.Key), "pending": u.Pending, "resetUnconfirmed": u.ResetInFlight != "", "error": issue, "capped": u.Capped, "account": u.Account.summary()})
+	}
+	data := c.consoleDetails()
+	data["machines"], data["inbounds"], data["users"] = machines, rows, users
+	return data
+}
+
+// Local edits can reuse the last live traffic sample if its servers,
+// paths and subscriber policies still match. This is a display revision,
+// never used to authorize a mutation, and contains no panel credentials.
+func (c config) consoleDetails() jsonObj {
+	hash := sha256.New()
+	for _, m := range c.Machines {
+		fmt.Fprintf(hash, "m%q%q%q%q%q%q%t\n", m.ID, m.Name, m.GUID, m.Config.URL, m.Config.Username, m.Config.Pin, m.Config.Token != "")
+	}
+	for _, p := range c.Profiles {
+		for _, e := range p.Edges {
+			fmt.Fprintf(hash, "e%q%q%q%d%q%d%q%d\n", p.ID, e.ID, e.MachineID, e.InboundID, e.ExitID, e.TransitID, e.OutboundTag, e.rate())
+		}
+	}
+	for _, u := range c.Users {
+		fmt.Fprintf(hash, "u%q%q%v%q%q%t%t%v%d\n", u.ID, u.ProfileID, u.Desired, u.Pending, u.LastError, u.ResetInFlight != "", u.Capped, u.Carried, len(u.Panels))
 	}
 	var batch string
 	var pending []string
 	if c.Rotation != nil {
 		batch, pending = c.Rotation.Batch, c.rotationPending()
 	}
-	return jsonObj{"machines": machines, "inbounds": rows, "users": users, "profiles": c.profileSummaries(), "invites": c.inviteSummaries(),
+	return jsonObj{"catalogVersion": fmt.Sprintf("%x", hash.Sum(nil)), "profiles": c.profileSummaries(), "invites": c.inviteSummaries(),
 		"rotationBatch": batch, "rotationPending": pending, "rotationVersion": c.rotationVersion(),
 		"publicURL": c.PublicURL, "portalURL": c.PublicURL + "/", "adminUsername": c.AdminUsername, "linksPending": c.LinksPending, "syncPending": c.hasPending(), "syncError": c.LinksError}
 }
 
 func (s *server) manage(ctx context.Context, c *config, action string, b []byte) (any, error) {
 	if action == "state" {
+		var req struct{ DetailsOnly bool }
+		if json.Unmarshal(b, &req) == nil && req.DetailsOnly {
+			data := c.consoleDetails()
+			users := make([]jsonObj, len(c.Users))
+			for i, u := range c.Users {
+				users[i] = jsonObj{"id": u.ID, "name": u.Name, "account": u.Account.summary(), "link": c.subscriptionURL(u.Key)}
+			}
+			data["detailsOnly"], data["users"] = true, users
+			return data, nil
+		}
 		return s.state(ctx, *c), nil
 	}
 	switch action {

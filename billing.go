@@ -229,11 +229,15 @@ func (s *server) commitDetails(c *config, profileID string, rates map[string]boo
 	if err := s.save(*c); err != nil {
 		return err
 	}
+	s.wakeSync()
+	return nil
+}
+
+func (s *server) wakeSync() {
 	select {
 	case s.syncRequested <- struct{}{}:
 	default:
 	}
-	return nil
 }
 
 func (s *server) updateRateLimit(ctx context.Context, c *config, u *subscriber, e linkEdge, p *panel.Client, hop bool) error {
@@ -271,12 +275,13 @@ func (s *server) updateRateLimit(ctx context.Context, c *config, u *subscriber, 
 	return subscription.UpdateLimit(ctx, p, b.Record, v, u.native(e, key, u.Capped).Total)
 }
 
-// Check each server once per attempt. Persist progress per path so a slow
-// or unavailable panel cannot force a full replay of a large batch.
+// Persist each new billing boundary before its write. Completed paths are
+// saved with the next boundary, an error, or a bounded progress checkpoint.
 func (s *server) applyRateChanges(ctx context.Context, c *config) error {
 	panels := make(map[string]*panel.Client)
 	failed := make(map[string]error)
 	var firstErr error
+	completed := 0
 	for i := range c.Users {
 		u := &c.Users[i]
 		for _, e := range c.edgesFor(*u) {
@@ -315,12 +320,14 @@ func (s *server) applyRateChanges(ctx context.Context, c *config) error {
 				continue
 			}
 			delete(c.RateChanges, key)
+			completed++
 			// finishLinkSync commits the last deletion and LinksPending
 			// together. An empty queue must never become a topology sync.
-			if len(c.RateChanges) != 0 {
+			if completed >= linkBatchSize && len(c.RateChanges) != 0 {
 				if err := s.save(*c); err != nil {
 					return err
 				}
+				completed = 0
 			}
 		}
 	}

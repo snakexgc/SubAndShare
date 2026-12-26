@@ -198,7 +198,7 @@ export function mountOutbounds() {
     g.data = null
     g.testing = false
     g.results.clear()
-    if (redraw) draw()
+    if (redraw) draw(g)
     // Allow one transient read failure after a write without replaying the write.
     const list = () => api('outboundList', {machineId:g.machine.id})
     try {
@@ -210,11 +210,11 @@ export function mountOutbounds() {
     } catch (error) {
       if (revision === g.revision) g.error = error.message
     }
-    if (root.isConnected && revision === g.revision) draw()
+    if (root.isConnected && revision === g.revision) draw(g)
     return revision !== g.revision || !g.error
   }
 
-  function draw() {
+  function draw(changed, filtering = false) {
     const q = filters.q.trim().toLowerCase()
     const groups = []
     let testing = false
@@ -222,6 +222,10 @@ export function mountOutbounds() {
       const {machine, data} = g
       testing ||= g.testing
       if (filters.server && machine.id !== filters.server) continue
+      if (changed && g !== changed) {
+        if (g.visible) groups.push(g.visible)
+        continue
+      }
       const matches = machine.name.toLowerCase().includes(q)
       const rows = []
       data?.rows.forEach((o,i) => {
@@ -231,10 +235,24 @@ export function mountOutbounds() {
           .some(x => String(x || '').toLowerCase().includes(q))) return
         rows.push(i)
       })
-      if (rows.length || (matches && (!filters.origin || !data))) groups.push({group:g, machine, rows})
+      g.visible = rows.length || (matches && (!filters.origin || !data)) ? {group:g, machine, rows} : null
+      if (g.visible) groups.push(g.visible)
     }
     probeMode.disabled = testing
     overview.innerHTML = folders.overview(groups)
+    if (filtering && folders.reuseRows(groups)) return
+    // One response must not rebuild other machines' rows or reset their
+    // active controls. Filtering can add or remove a whole directory.
+    if (changed) {
+      const parent = [...content.querySelectorAll('.ib-parent')].find(b => b.dataset.machine === changed.machine.id)
+      const current = groups.find(view => view.group === changed)
+      if (!parent && !current) return
+      if (parent && current) {
+        if (parent.nextElementSibling?.classList.contains('ib-children')) parent.nextElementSibling.remove()
+        parent.outerHTML = directory(current)
+        return
+      }
+    }
     content.innerHTML = table(groups)
   }
 
@@ -244,7 +262,7 @@ export function mountOutbounds() {
     for (const g of machines.values()) {
       if (!g.revision && (!filters.server || filters.server === g.machine.id)) load(g, false)
     }
-    draw()
+    draw(null, true)
   }
   for (const input of root.querySelectorAll('.toolbar [name]')) {
     const update = () => {
@@ -293,7 +311,7 @@ export function mountOutbounds() {
       g.testing = true
       const indexes = rows.map((v,i) => v.testable && (key === 'testAll' || index === i) ? i : -1).filter(i => i >= 0)
       for (const i of indexes) results.set(i, {pending:true})
-      draw()
+      draw(g)
       try {
         const batch = await send('Test', key === 'test' ? {...ref,mode} : {all:true,mode})
         if (!current()) return
@@ -303,7 +321,7 @@ export function mountOutbounds() {
         if (current()) {
           g.testing = false
           for (const i of indexes) if (results.get(i)?.pending) results.delete(i)
-          draw()
+          draw(g)
         }
       }
       return

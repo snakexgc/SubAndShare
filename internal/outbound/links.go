@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"unicode"
@@ -39,12 +40,21 @@ func (s *snapshot) linkTargets() ([]string, error) {
 }
 
 func LinkInventory(ctx context.Context, p API) (targets []string, version string, err error) {
+	targets, version, _, err = ReadLinkSnapshot(ctx, p)
+	return
+}
+
+// LinkSnapshot is private to one inventory read. Never expose the template
+// to the browser or use it to commit a later write.
+type LinkSnapshot struct{ data *snapshot }
+
+func ReadLinkSnapshot(ctx context.Context, p API) ([]string, string, *LinkSnapshot, error) {
 	s, err := read(ctx, p)
 	if err != nil {
-		return nil, "", err
+		return nil, "", nil, err
 	}
-	targets, err = s.linkTargets()
-	return targets, s.version(""), err
+	targets, err := s.linkTargets()
+	return targets, s.version(""), &LinkSnapshot{s}, err
 }
 
 // A rule always matches both the local inbound and the native client email.
@@ -53,6 +63,21 @@ type LinkRule struct {
 	Tag, Inbound, Target string
 	Users                []string
 	Outbound             map[string]any
+}
+
+// Matches runs the same validation and comparison as SyncLinks, on a copy.
+// setLinks replaces the outbounds and routing.rules arrays.
+func (v *LinkSnapshot) Matches(rules []LinkRule) bool {
+	if v == nil || v.data == nil {
+		return false
+	}
+	s := *v.data
+	s.Template = maps.Clone(s.Template)
+	if routing := obj(s.Template["routing"]); routing != nil {
+		s.Template["routing"] = maps.Clone(routing)
+	}
+	changed, err := s.changeLinks(rules)
+	return err == nil && !changed
 }
 
 // SyncLinks replaces the entire managed subset of one server in one update.
@@ -72,18 +97,23 @@ func syncLinks(ctx context.Context, p API, rules []LinkRule, force bool) error {
 	if err != nil {
 		return err
 	}
-	before, err := json.Marshal(s.Template)
-	if err != nil {
-		return err
-	}
-	if err := s.setLinks(rules); err != nil {
-		return err
-	}
-	after, err := json.Marshal(s.Template)
-	if err != nil || !force && bytes.Equal(before, after) {
+	changed, err := s.changeLinks(rules)
+	if err != nil || !force && !changed {
 		return err
 	}
 	return s.commitConfig(ctx, p, "链路规则")
+}
+
+func (s *snapshot) changeLinks(rules []LinkRule) (bool, error) {
+	before, err := json.Marshal(s.Template)
+	if err != nil {
+		return false, err
+	}
+	if err := s.setLinks(rules); err != nil {
+		return false, err
+	}
+	after, err := json.Marshal(s.Template)
+	return !bytes.Equal(before, after), err
 }
 
 func (s *snapshot) setLinks(plan []LinkRule) error {

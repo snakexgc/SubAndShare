@@ -1,4 +1,4 @@
-import {api, esc, icon, modal, refresh, showLinkSync, state, toast} from './ui.js'
+import {api, esc, icon, modal, state, inboundKey} from './ui.js'
 
 const key = e => JSON.stringify([e.machineId,e.inboundId,e.exitId,e.outboundTag])
 const rate = e => e.multiplier ?? (e.machineId === e.exitId ? 1 : 2)
@@ -11,9 +11,10 @@ const parseRate = str => {
 
 function groupedLinks(data) {
   const machines = new Map(state.machines.map(m => [m.id,m.name]))
+  const sources = new Map(state.inbounds.filter(r => !r.nodeId).map(r => [inboundKey(r),r]))
   const rows = (data.globalLinks || []).map(link => {
     const {machineId,inboundId,exitId,outboundTag} = link
-    const source = state.inbounds.find(r => r.machineId === machineId && r.id === inboundId && !r.nodeId)
+    const source = sources.get(inboundKey({machineId,id:inboundId}))
     const entry = machines.get(machineId) || machineId, exit = machines.get(exitId) || exitId
     const inbound = `${source?.remark?.trim() || source?.tag || '入站'} #${inboundId}${source?.port ? ' · '+source.port : ''}`
     const route = `${entry} / ${inbound} → ${exit} / ${outboundTag}`
@@ -64,7 +65,7 @@ function renderRow(row,i,locked) {
   </div>`
 }
 
-export function mountGlobalLinks(root,data,onDirty) {
+export function mountGlobalLinks(root,data,onDirty,onSaved) {
   const rows = groupedLinks(data)
   onDirty(false)
   if (!rows.length) {
@@ -164,7 +165,7 @@ export function mountGlobalLinks(root,data,onDirty) {
   save.onclick = () => {
     const invalid = find('[aria-invalid=true]')
     if (invalid) { resetFilter(); invalid.focus(); return }
-    reviewChanges(rows.filter(r=>r.diff),data.version)
+    reviewChanges(rows.filter(r=>r.diff),data.version,onSaved)
   }
 }
 
@@ -191,7 +192,7 @@ function confirmed(data,rows,changes) {
   })
 }
 
-function reviewChanges(rows,version) {
+function reviewChanges(rows,version,onSaved) {
   const choices = [], changes = []
   const profiles = new Set(rows.flatMap(row => row.members.map(m=>m.profile.id)))
   const summary = rows.map(({link,route,members,diff}) => {
@@ -246,7 +247,11 @@ function reviewChanges(rows,version) {
           const result = await api('linksGlobalSave',{version,changes})
           pending = result?.pending
         } catch (err) {
-          if (err.pending || err.status >= 400 && err.status < 500) {
+          if (err.pending) {
+            pending = true
+            return err.message
+          }
+          if (err.status >= 400 && err.status < 500) {
             for (const el of f.querySelectorAll('[data-choice],[data-all]')) el.disabled = false
             throw err
           }
@@ -257,11 +262,7 @@ function reviewChanges(rows,version) {
       }
       return pending ? '统一设置已保存，正在后台同步倍率' : '已保存统一设置，请刷新客户端订阅'
     },
-    afterSave: async () => {
-      if (pending) return showLinkSync()
-      try { await refresh() }
-      catch { toast('统一设置已保存，连接恢复后请刷新页面。') }
-    }
+    afterSave: () => onSaved(pending)
   })
   if (!choices.length) return
   const selects = [...form.querySelectorAll('[data-choice]')]

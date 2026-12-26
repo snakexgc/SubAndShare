@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"subandshare/internal/inbound"
+	"subandshare/internal/panel"
 	"subandshare/internal/subscription"
 )
 
@@ -239,7 +240,36 @@ func sameIDs(a, b []int) bool {
 	return slices.Equal(a, b)
 }
 
-func (s *server) panelShare(ctx context.Context, c config, u subscriber, e linkEdge) (out panelShare) {
+// Scope the two common reads to a single subscription request. Neither
+// identity checks nor client traffic are shared across distinct grants.
+type sharePanel struct {
+	client func() (*panel.Client, error)
+	rows   func() ([]inbound.Summary, error)
+}
+
+func (s *server) sharePanels(ctx context.Context, c config, u subscriber) map[string]sharePanel {
+	panels := make(map[string]sharePanel)
+	for _, b := range u.Panels {
+		id := b.MachineID
+		if _, ok := panels[id]; ok {
+			continue
+		}
+		client := sync.OnceValues(func() (*panel.Client, error) {
+			return s.verifiedPanel(ctx, c, id)
+		})
+		rows := sync.OnceValues(func() ([]inbound.Summary, error) {
+			p, err := client()
+			if err != nil {
+				return nil, err
+			}
+			return inbound.List(ctx, p)
+		})
+		panels[id] = sharePanel{client: client, rows: rows}
+	}
+	return panels
+}
+
+func (s *server) panelShare(ctx context.Context, c config, u subscriber, e linkEdge, panels map[string]sharePanel) (out panelShare) {
 	if path := c.pathRotation(u, e); path != nil {
 		// Do not query an unavailable panel or publish the old credentials.
 		out.usage = path.Usage
@@ -256,7 +286,8 @@ func (s *server) panelShare(ctx context.Context, c config, u subscriber, e linkE
 	}
 	m, _ := c.machine(e.MachineID)
 	exit, _ := c.machine(e.ExitID)
-	p, err := s.verifiedPanel(ctx, c, b.MachineID)
+	entry := panels[b.MachineID]
+	p, err := entry.client()
 	if err != nil {
 		out.err = err
 		return
@@ -288,7 +319,7 @@ func (s *server) panelShare(ctx context.Context, c config, u subscriber, e linkE
 			out.err = subscription.ErrDenied
 			return
 		}
-		hp, err := s.verifiedPanel(ctx, c, h.MachineID)
+		hp, err := panels[h.MachineID].client()
 		if err != nil {
 			out.err = err
 			return
@@ -303,7 +334,7 @@ func (s *server) panelShare(ctx context.Context, c config, u subscriber, e linkE
 			links = nil
 		}
 	}
-	rows, err := inbound.List(ctx, p)
+	rows, err := entry.rows()
 	if err != nil {
 		out.err = err
 		return
@@ -346,10 +377,11 @@ func (s *server) aggregate(ctx context.Context, c config, u subscriber) (portalD
 		return portalData{}, nil, subscription.ErrDenied
 	}
 	edges := c.edgesFor(u)
+	panels := s.sharePanels(ctx, c, u)
 	parts := make([]panelShare, len(edges))
 	var wg sync.WaitGroup
 	for i, e := range edges {
-		wg.Go(func() { parts[i] = s.panelShare(ctx, c, u, e) })
+		wg.Go(func() { parts[i] = s.panelShare(ctx, c, u, e, panels) })
 	}
 	wg.Wait()
 	out := portalData{Username: u.Account.Username, Name: u.Name, Nodes: []portalNode{}, Monthly: u.Desired.Monthly, Total: u.Desired.Total, ExpiryTime: u.Desired.ExpiryTime}

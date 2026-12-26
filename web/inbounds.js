@@ -41,7 +41,7 @@ function row(r) {
   const transport = [r.network === 'tcp' ? 'RAW' : r.network, r.security !== 'none' && r.security]
     .filter(Boolean).map(s => s.toUpperCase()).join(' · ')
   const used = size(r.up + r.down)
-  return `<tr>
+  return `<tr data-row="${r.id}">
     <td><strong title="${esc(title(r))}">${esc(title(r))}</strong>${r.shareAddr ? `<div class="muted">${esc(r.shareAddr)}</div>` : ''}</td>
     <td><span class="mono">${esc(r.protocol.toUpperCase())}</span>
       <div class="muted">${esc(transport || '—')}</div></td>
@@ -116,7 +116,7 @@ function redraw() {
   folders.resetSearch()
   const groups = directories()
   document.querySelector('#ib-overview').innerHTML = folders.overview(groups)
-  document.querySelector('#ib-result').innerHTML = table(groups)
+  if (!folders.reuseRows(groups)) document.querySelector('#ib-result').innerHTML = table(groups)
 }
 
 document.addEventListener('input', ({ target }) => {

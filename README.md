@@ -40,6 +40,8 @@ SubAndShare 是一个用 Go 编写的多服务器订阅管理服务，Web 界面
 
 已有订阅没有登录账号时，点击「绑定账号」生成绑定邀请。受邀人注册后沿用原订阅地址、授权和用量。修改该订阅的显示名称、规则、额度、周期、启用状态或到期时间会使未使用的绑定邀请失效。解除绑定只会撤销网页登录权限，原订阅和节点仍然有效。如需停止节点访问，请停用该用户。
 
+订阅用户列表每页显示 50 人，搜索和筛选会匹配全部用户。仅修改显示名称时，只更新本地记录，原订阅可以继续下载。原样保存不会写入面板或撤销已有绑定邀请。
+
 管理员可在「订阅用户」点击「添加我的订阅」或将已有订阅绑定到自己的管理员账号。只有管理员能进入「管理后台」，解除个人订阅绑定不影响管理权限。
 
 订阅返回 Base64 编码的分享链接列表，响应头 `Subscription-Userinfo` 提供上传量、下载量、总额度和过期时间。暂未单独生成 Clash YAML 和 sing-box JSON。
@@ -175,6 +177,10 @@ SubAndShare 是一个用 Go 编写的多服务器订阅管理服务，Web 界面
 
 删除入站、服务器或被选为出口的出站前，先在所有规则中解除相关连线。当直接在 3x-ui 改动入站或模板时，请在「链路规则」点击「同步全部规则」。跨机写入可能部分成功，系统会保留同步任务。
 
+「同步全部规则」会先核对面板上的账号、授权、路由和中转参数。一致时跳过写入，单个用户的授权发生变化时只修复相关用户。共享路由异常时会重新同步。大批量变更先保存计划，再由后台执行。页面显示已准备和已生效的人数，看到「已受理」后无需重复提交。同步失败或服务重启时会从已保存的进度恢复。
+
+管理页的「更新于」记录最近一次成功读取完整状态的时间。切换页面或只修改本地名称时保留原有流量数据，需要最新读数时可手动刷新。
+
 ## Docker 部署
 
 镜像支持 Linux AMD64 和 ARM64。仓库和 [GitHub Release](https://github.com/snakexgc/SubAndShare/releases/latest) 附带的 `compose.yaml` 默认使用 `ghcr.io/snakexgc/subandshare:latest`，跟随最近一次成功发布的镜像，包括预发布版本和补发的旧版本。首次部署时在部署目录执行以下命令。
@@ -192,7 +198,7 @@ SAS_PORT=8650
 TZ=Asia/Shanghai
 ```
 
-默认仅在本机的 8650 端口开放，月度重置时区为 UTC。如需固定版本，可在 `.env` 设置 `SAS_IMAGE=ghcr.io/snakexgc/subandshare:v1.4.1`。
+默认仅在本机的 8650 端口开放，月度重置时区为 UTC。如需固定版本，可在 `.env` 设置 `SAS_IMAGE=ghcr.io/snakexgc/subandshare:v1.4.2`。
 
 **更新服务**时在部署目录运行以下命令。第一步拉取镜像，第二步让容器使用新镜像。无需每次重新下载 Compose 文件。
 
@@ -266,6 +272,8 @@ go vet ./...
 go test -race ./...
 ```
 
+可选的控制台回归测试使用模拟数据，覆盖桌面和手机宽度下的筛选、分页、草稿保留和任务进度。安装 Playwright Core 和配套 Chromium 后运行 `node scripts/console-ui-test.cjs`。如模块未安装在当前项目，可用环境变量 `PLAYWRIGHT_CORE` 指向本地模块目录。
+
 ### GitHub 自动发布
 
 项目包含两个在推送 Git tag 时运行的 Actions 工作流。
@@ -273,14 +281,14 @@ go test -race ./...
 - [release.yml](.github/workflows/release.yml) 编译对应 tag 的 Windows、Linux AMD64 和 ARM64 发行包，上传到同名 GitHub Release，并附带 Compose 部署文件和 SHA-256 校验和。
 - [docker.yml](.github/workflows/docker.yml) 每次推送 Git 标签时构建 Linux AMD64 和 ARM64 镜像，给同一份镜像同时打上 `ghcr.io/snakexgc/subandshare:<tag>` 和 `ghcr.io/snakexgc/subandshare:latest` 两个标签。预发布版本和补发的旧版本也会更新 `latest`。
 
-例如，发布 `v1.4.1` 版本时，在已提交代码的 Git 仓库中执行以下命令。
+例如，发布 `v1.4.2` 版本时，在已提交代码的 Git 仓库中执行以下命令。
 
 ```sh
-git tag -a v1.4.1 -m "Release v1.4.1"
-git push origin v1.4.1
+git tag -a v1.4.2 -m "Release v1.4.2"
+git push origin v1.4.2
 ```
 
-Git tag 同时用作 Docker 镜像 tag，请使用 `v1.4.1` 等合法的 OCI 镜像标签。两个工作流使用 GitHub Actions 提供的 `GITHUB_TOKEN` 发布。
+Git tag 同时用作 Docker 镜像 tag，请使用 `v1.4.2` 等合法的 OCI 镜像标签。两个工作流使用 GitHub Actions 提供的 `GITHUB_TOKEN` 发布。
 
 ### 双面板联调
 

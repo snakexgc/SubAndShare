@@ -1,4 +1,4 @@
-import { api, state, hasGrant, inboundKey, esc, icon, modal, confirmAction, size, on, copy } from './ui.js'
+import { api, state, hasGrant, inboundKey, esc, icon, modal, confirmAction, size, on, copy, refresh, refreshDetails, keepSnapshot } from './ui.js'
 
 const GiB = 1024 ** 3
 const dateFormat = new Intl.DateTimeFormat('zh-CN', {
@@ -18,7 +18,10 @@ function loginStatus(u) {
 }
 
 const loginLabels = { none: '未绑定', active: '用户账号', admin: '我的订阅' }
-const profileName = id => state.profiles.find(p => p.id === id)?.name || '未知规则'
+function profileNames() {
+  const names = new Map(state.profiles.map(p => [p.id,p.name]))
+  return id => names.get(id) || '未知规则'
+}
 const bindingInvite = u => state.invites.find(i => i.userId === u.id)
 const inviteURL = i => new URL(i.link, location.origin).href
 
@@ -31,14 +34,14 @@ function accountLink(u) {
     aria-label="${label} · ${esc(u.name)}" title="${label} · ${esc(text)}">${icon(status === 'admin' ? 'crown' : 'user')}<span>${esc(text)}</span></button>`
 }
 
-function row(u) {
+function row(u, machines, inbounds, profileName) {
   const [label, color] = status(u)
   const used = u.up + u.down
   const profile = esc(profileName(u.profileId))
   const servers = new Set(u.grants.map(g => g.machineId))
   const names = u.grants.map(g => {
-    const m = state.machines.find(m => m.id === g.machineId)
-    const i = state.inbounds.find(i => inboundKey(i) === inboundKey(g))
+    const m = machines.get(g.machineId)
+    const i = inbounds.get(inboundKey(g))
     return (m?.name || '未知服务器') + ' · ' + (i?.remark || i?.tag || '入站 #' + g.id)
   }).join('、')
   const action = (key, glyph, title, text = '') =>
@@ -78,12 +81,27 @@ function usersOnServer() {
   return serverFilter ? state.users.filter(u => hasGrant(u, serverFilter)) : state.users
 }
 
-function userRows(users) {
-  return users.map(row).join('') || '<tr><td colspan="6" class="empty">暂无符合条件的用户</td></tr>'
+const pageSize = 50
+function pager(count, page) {
+  if (count <= pageSize) return ''
+  const pages = Math.ceil(count / pageSize)
+  return `<button data-page="${page-1}" ${page===0?'disabled':''}>上一页</button>
+    <span class="muted" role="status">第 ${page+1} / ${pages} 页</span>
+    <button data-page="${page+1}" ${page+1>=pages?'disabled':''}>下一页</button>`
+}
+
+function userRows(users, page = 0) {
+  const machines = new Map(state.machines.map(m => [m.id,m]))
+  const inbounds = new Map(state.inbounds.map(i => [inboundKey(i),i]))
+  const profileName = profileNames()
+  const visible = users.slice(page * pageSize, (page + 1) * pageSize)
+  return visible.map(u => row(u, machines, inbounds, profileName)).join('') ||
+    '<tr><td colspan="6" class="empty">暂无符合条件的用户</td></tr>'
 }
 
 function pendingInvites() {
   if (!state.invites.length) return ''
+  const profileName = profileNames()
   return `<details class="card invite-list" open>
     <summary>待使用邀请（${state.invites.length}）<span class="hint">每条链接仅可注册一个账号</span></summary>
     <ul>${state.invites.map(i => `<li>
@@ -109,7 +127,7 @@ on('inviteRevoke', b => {
     '撤销邀请', async () => {
       await api('inviteRevoke', { id: invite.id })
       return '邀请已撤销'
-    })
+    }, refreshDetails)
 })
 
 export function renderUsers() {
@@ -141,10 +159,11 @@ export function renderUsers() {
       <thead><tr><th>用户 / 登录账号</th><th>状态</th><th>链路规则</th><th>已用 / 总流量</th><th>到期时间</th><th>操作</th></tr></thead>
       <tbody>${userRows(users)}</tbody>
     </table></div>
+    <div class="user-pages" aria-label="用户分页">${pager(users.length, 0)}</div>
   </section>`
 }
 
-function filterUsers(table) {
+function filterUsers(table, requestedPage = 0) {
   const query = table.querySelector('input').value.trim().toLowerCase()
   serverFilter = table.querySelector('[name=server]').value
   const filter = table.querySelector('[name=status]').value
@@ -156,8 +175,21 @@ function filterUsers(table) {
     [u.name, u.account.username].some(s => s.toLowerCase().includes(query)))
   table.querySelector('[data-action=users-reset]').hidden = !(serverFilter || profile || query || filter || login)
   table.querySelector('[aria-live]').textContent = `${users.length} 位用户`
-  table.querySelector('tbody').innerHTML = userRows(users)
+  const page = Math.max(0, Math.min(requestedPage, Math.ceil(users.length / pageSize) - 1))
+  table.dataset.page = page
+  table.querySelector('tbody').innerHTML = userRows(users, page)
+  table.querySelector('.user-pages').innerHTML = pager(users.length, page)
 }
+
+document.addEventListener('click', e => {
+  const button = e.target.closest('#users-table [data-page]')
+  if (!button || button.disabled) return
+  const table = button.closest('#users-table')
+  filterUsers(table, Number(button.dataset.page))
+  const first = table.querySelector('tbody button')
+  first?.focus({preventScroll:true})
+  table.scrollIntoView({block:'start'})
+})
 
 document.addEventListener('input', e => {
   const table = e.target.closest('#users-table')
@@ -184,10 +216,17 @@ function subscriptionForm(u, owner = false) {
   const inviting = !u && !owner
   const defaultName = owner ? state.adminUsername : u?.account.username || u?.name || ''
   const expiry = localTime(u?.expiryTime)
+  let local = false, details = inviting
   const form = modal({
     title: inviting ? '邀请用户' : owner ? '添加我的订阅' : '编辑用户',
     submit: inviting ? '生成邀请链接' : owner ? '添加订阅' : '保存更改',
     wide: true,
+    afterSave: () => {
+      if (details) return refreshDetails()
+      if (!local) return refresh()
+      const table = document.querySelector('#users-table')
+      if (table) filterUsers(table, Number(table.dataset.page || 0))
+    },
     body: `<div class="form-grid">
       ${inviting ? '<p class="hint full">对方通过链接自行设置用户名和密码，注册后自动启用。每条链接仅限一人使用，订阅到期或撤销邀请后失效。</p>' : ''}
       ${owner ? `<p class="hint full">订阅将绑定管理员账号「${esc(state.adminUsername)}」，可在「我的节点」查看。</p>` : ''}
@@ -227,7 +266,19 @@ function subscriptionForm(u, owner = false) {
       const input = { total, expiryTime, monthly }
       if (inviting) return createInvite(f, { name, profileId, input })
       const account = owner ? { forAdmin: true } : { id: u.id }
-      await api('userSave', { ...account, name, profileId, input: { ...input, enable } })
+      const result = await api('userSave', { ...account, name, profileId, input: { ...input, enable } })
+      // Trust local-only edits only for this exact snapshot. A concurrent
+      // policy change or stale invitation needs a fresh account view.
+      if (result.local && u && result.id === u.id && state.users.includes(u) &&
+        u.profileId === profileId && u.total === total && u.monthly === monthly &&
+        u.enable === enable && u.expiryTime === expiryTime && typeof result.name === 'string') {
+        if (result.inviteRevoked || bindingInvite(u)) details = true
+        else {
+          keepSnapshot()
+          u.name = result.name
+          local = true
+        }
+      }
       if (owner) serverFilter = ''
       return owner ? '已添加到「我的节点」' : '用户已更新'
     }
@@ -344,7 +395,7 @@ function assignAccount(u) {
   const mine = state.users.some(member => loginStatus(member) === 'admin')
   const expired = u.expiryTime && u.expiryTime <= Date.now()
   const form = modal({
-    title: '绑定账号', submit: '生成邀请链接',
+    title: '绑定账号', submit: '生成邀请链接', afterSave: refreshDetails,
     body: `<div class="login-fields">
       <p>为订阅「${esc(u.name)}」生成一次性邀请链接。受邀人注册后将绑定此订阅，原订阅链接、流量和到期时间保持不变。</p>
       ${expired ? '<p class="hint warning">订阅已到期。请先编辑用户延长有效期，再生成邀请。</p>' : ''}
@@ -390,7 +441,7 @@ function passwordReceipt(account, enabled) {
 
 function resetPassword(u) {
   const form = modal({
-    title: '重设密码', submit: '保存新密码',
+    title: '重设密码', submit: '保存新密码', afterSave: refreshDetails,
     body: `<div class="login-fields">
       <p class="hint">保存后，旧密码立即失效，用户需在所有设备上重新登录。</p>
       ${loginField('username', '登录用户名')}
@@ -441,7 +492,7 @@ on('userAccount', button => {
     : `账号「${esc(u.account.username)}」将无法登录，现有登录会话立即失效。`
   form.querySelector('[data-revoke]').onclick = () => confirmAction('解除绑定',
     `<strong>${esc(u.name)}</strong><p>${detail}原订阅链接和节点授权仍保留。如需停止节点访问，请在编辑用户时取消「启用用户」。</p>`,
-    '确认解除', () => api('accountRevoke', { id: u.id }))
+    '确认解除', () => api('accountRevoke', { id: u.id }), refreshDetails)
 })
 
 for (const [action, title, detail] of [

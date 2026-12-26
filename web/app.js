@@ -1,4 +1,4 @@
-import {api, state, esc, icon, toast, modal, refresh, on, connect, clearState} from './ui.js'
+import {api, state, esc, icon, toast, modal, refresh, refreshDetails, on, connect, clearState} from './ui.js'
 import {renderInbounds,openInbound,rotationAction} from './inbounds.js'
 import {renderUsers,openInvite,openOwner} from './users.js'
 import {renderMachines} from './machines.js'
@@ -41,7 +41,7 @@ on('copySite',async()=>{
 })
 on('url',()=>modal({title:'订阅访问地址',body:`<label>外部地址<input name="url" type="url" placeholder="https://sub.example.com" value="${esc(state.publicURL)}"></label>
  <p class="hint">填写站点首页地址，例如 https://sub.example.com。系统会自动生成订阅链接。</p>`,submit:'保存地址',
- onSubmit:async f=>{await api('publicURL',{url:f.elements.url.value.trim()})}}))
+ afterSave:refreshDetails, onSubmit:async f=>{await api('publicURL',{url:f.elements.url.value.trim()})}}))
 on('password',()=>modal({title:'修改管理密码',body:`<div class="form-grid">
  <label class="full">原密码<input type="password" name="old" autocomplete="current-password" required></label>
  <label class="full">新密码<input type="password" name="password" placeholder="10 至 256 字节" autocomplete="new-password" required></label></div>`,
@@ -51,13 +51,16 @@ on('quickIB',b=>openInbound(b.dataset.id))
 on('inviteUser',openInvite)
 on('addOwner',openOwner)
 on('logout',async()=>{await api('logout');signedOut()})
-on('refresh',async b=>{b.classList.add('rotating');await refresh()})
+on('refresh',async b=>{
+ b.classList.add('rotating')
+ try{await refresh()}finally{b.classList.remove('rotating')}
+})
 let logged=false
 function adminPage(){
  const key=location.hash.slice(1)
  return Object.hasOwn(views,key) ? key : ''
 }
-function draw(){
+function draw(previousLinks){
  const page=adminPage()
  if(!page)return location.replace('/portal/')
  logged=true
@@ -65,7 +68,6 @@ function draw(){
  const reset=state.users.find(u=>u.resetUnconfirmed)
  document.title=title+' · SubAndShare'
  const counts={servers:state.machines.length,inbounds:state.inbounds.length,users:state.users.length}
- const now=new Date().toLocaleTimeString('zh-CN',{hour12:false})
  app.innerHTML=`<div class="layout">
  <aside>${brand}
  <nav aria-label="主导航">${Object.entries(views).map(([id,[label,key]])=>`<a href="#${id}" ${id===page?'aria-current="page"':''}>${icon(key)}${label}${counts[id]?`<small>${counts[id]}</small>`:''}</a>`).join('')}</nav>
@@ -75,7 +77,7 @@ function draw(){
  <main>
  <header class="bar"><div class="crumb">${icon(glyph)}<span>控制台</span><span class="slash">/</span>${title}</div>
  <div class="actions"><a class="my-nodes" href="/portal/">${icon('nodes')}我的节点</a>
- <span class="muted">更新于 ${now}</span><button class="icon" data-action="refresh" aria-label="刷新数据" title="刷新数据">${icon('refresh')}</button><button class="icon mobile" data-action="logout" aria-label="退出登录">${icon('logout')}</button></div></header>
+ <span class="muted" title="最近一次刷新面板数据">更新于 ${esc(state.updatedAt)}</span><button class="icon" data-action="refresh" aria-label="刷新数据" title="刷新数据">${icon('refresh')}</button><button class="icon mobile" data-action="logout" aria-label="退出登录">${icon('logout')}</button></div></header>
  <div class="content">
  <div class="heading"><h1>${title}</h1>
  ${cta?`<div class="actions page-actions">
@@ -88,13 +90,14 @@ function draw(){
  ${state.rotationPending?.length?`还有 ${state.rotationPending.length} 台服务器待处理。`:'正在核对入站和用户凭据。'}</div>
  ${page==='inbounds'?'':'<button data-action="ib-rotate">查看轮换进度</button>'}</div>`:
  state.syncPending?`<div class="notice sync-notice" role="status"><div><strong>修改已保存，后台将自动继续同步。</strong>
+ <span data-sync-progress>${esc(state.syncProgress)}</span>
  ${state.syncError?`<div>${esc(state.syncError)}</div>`:''}</div><button data-action="syncNow">${icon('refresh')}立即重试</button></div>`:''}
  ${body()}
  </div>
  </main>
  </div>`
  if(page==='outbounds')mountOutbounds()
- if(page==='links')mountLinks()
+ if(page==='links')mountLinks(previousLinks)
 }
 const registrationPage = () => location.pathname === '/register'
 window.addEventListener('hashchange',()=>{

@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	bolt "go.etcd.io/bbolt"
@@ -144,8 +145,66 @@ func setPassword(p string, salt, hash *[]byte) error {
 }
 
 type vault struct {
-	db     *bolt.DB
-	cipher cipher.AEAD
+	db      *bolt.DB
+	cipher  cipher.AEAD
+	pending atomic.Pointer[pendingSnapshot]
+}
+
+// Key progress by the actual bbolt snapshot so a reader racing a commit
+// cannot publish an older task state.
+type pendingSnapshot struct {
+	revision  int
+	Pending   bool `json:"pending"`
+	Total     int  `json:"total"`
+	Staged    int  `json:"staged"`
+	Completed int  `json:"completed"`
+}
+
+func (c config) pendingSnapshot(revision int) pendingSnapshot {
+	p := pendingSnapshot{revision: revision, Pending: c.hasPending()}
+	if c.LinksPending && c.Rotation == nil && len(c.RateChanges) == 0 && c.PendingInbound == nil && len(c.DetachKeys) == 0 {
+		for _, u := range c.Users {
+			if !c.syncing(u) {
+				continue
+			}
+			p.Total++
+			if u.Pending == "" {
+				p.Completed++
+			}
+			if u.Pending == "" || c.LinkStages[u.ID] {
+				p.Staged++
+			}
+		}
+	}
+	return p
+}
+
+func (v *vault) cachePending(revision int, c config) {
+	for {
+		prev := v.pending.Load()
+		if prev != nil && prev.revision >= revision {
+			return
+		}
+		next := c.pendingSnapshot(revision)
+		if v.pending.CompareAndSwap(prev, &next) {
+			return
+		}
+	}
+}
+
+func (v *vault) syncStatus() (pendingSnapshot, error) {
+	var revision int
+	if err := v.db.View(func(tx *bolt.Tx) error {
+		revision = tx.ID()
+		return nil
+	}); err != nil {
+		return pendingSnapshot{}, err
+	}
+	if p := v.pending.Load(); p != nil && p.revision == revision {
+		return *p, nil
+	}
+	c, err := v.load()
+	return c.pendingSnapshot(0), err
 }
 
 func openVault(dir string) (*vault, error) {
@@ -206,17 +265,19 @@ func openVault(dir string) (*vault, error) {
 		return nil, err
 	}
 	ok = true
-	return &vault{db, a}, nil
+	return &vault{db: db, cipher: a}, nil
 }
 
 var storageKey = []byte("config-v1")
 
 func (v *vault) load() (config, error) {
+	var revision int
 	var data struct {
 		config
 		Links []linkEdge // the original single graph, read only on upgrade
 	}
 	err := v.db.View(func(tx *bolt.Tx) error {
+		revision = tx.ID()
 		b := tx.Bucket([]byte("sas"))
 		if b == nil {
 			return nil
@@ -256,6 +317,7 @@ func (v *vault) load() (config, error) {
 	if err := c.validateProfiles(); err != nil {
 		return config{}, fmt.Errorf("数据库结构与当前版本不匹配：%w", err)
 	}
+	v.cachePending(revision, c)
 	return c, nil
 }
 
@@ -270,6 +332,8 @@ func (v *vault) save(c config) error {
 		if err != nil {
 			return err
 		}
+		revision := tx.ID()
+		tx.OnCommit(func() { v.cachePending(revision, c) })
 		return b.Put(storageKey, sealed)
 	})
 }

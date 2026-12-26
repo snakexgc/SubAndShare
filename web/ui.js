@@ -63,21 +63,32 @@ export function clearState(){
  clearTimeout(syncTimer)
  dialog.close()
  dialog.replaceChildren()
- Object.assign(state,{machines:[],users:[],inbounds:[],profiles:[],invites:[],publicURL:'',portalURL:'',adminUsername:'',linksPending:false,syncPending:false,syncError:'',rotationBatch:'',rotationPending:[]})
+ Object.assign(state,{machines:[],users:[],inbounds:[],profiles:[],invites:[],publicURL:'',portalURL:'',adminUsername:'',linksPending:false,syncPending:false,syncError:'',syncProgress:'',rotationBatch:'',rotationPending:[],catalogVersion:'',updatedAt:''})
 }
-const editing=()=>dialog.open || document.querySelector('#links [data-op="save"]:enabled')
+const dirtyLinks=()=>document.querySelector('#links [data-op="save"]:enabled')
+const editing=()=>dialog.open || dirtyLinks()
 // Poll only local task state while a saved operation is outstanding. Never
 // replace an open editor or discard unsaved link names or ordering.
-function watchSync(id){
+function watchSync(id,immediate=false){
  clearTimeout(syncTimer)
  if(!state.syncPending && !state.rotationBatch)return
  syncTimer=setTimeout(async()=>{
   if(id!==stamp)return
   try{
    if(!editing() && !document.hidden){
-    const done=state.rotationBatch
-     ? (await api('inboundRotateCheck',{batch:state.rotationBatch,items:[]})).done
-     : !await api('syncStatus')
+    let done
+    if(state.rotationBatch){
+     done=(await api('inboundRotateCheck',{batch:state.rotationBatch,items:[]})).done
+    }else{
+     const status=await api('syncStatus',{detailsOnly:true})
+     if(id!==stamp)return
+     done=typeof status==='boolean' ? !status : !status.pending
+     if(!done){
+      state.syncProgress=status.total>0 ? `共 ${status.total} 位用户，已准备 ${status.staged} 位，已生效 ${status.completed} 位。` : ''
+      const label=document.querySelector('[data-sync-progress]')
+      if(label && label.textContent!==state.syncProgress)label.textContent=state.syncProgress
+     }
+    }
     if(done && id===stamp && !editing()){
      await refresh(true)
      return
@@ -90,26 +101,48 @@ function watchSync(id){
    }
   }
   if(id===stamp)watchSync(id)
- },5000)
+ },immediate?0:5000)
 }
-export async function refresh(background=false){
+// Do not let an earlier in-flight state request roll back a local edit.
+export function keepSnapshot(){watchSync(++stamp)}
+// A metadata edit does not need live traffic. Only merge a local snapshot
+// when every grant and server still matches the last full inventory.
+export const refreshDetails=()=>refresh(false,true)
+function blocked(background){
+ if(!dirtyLinks())return false
+ if(!background)toast('请先保存或撤销链路更改，再刷新页面。')
+ return true
+}
+export async function refresh(background=false,detailsOnly=false){
+ if(blocked(background))return
  const id=++stamp
  try{
-  const data=await api('state')
-  if(id!==stamp || (background && editing()))return
-  Object.assign(state,{rotationBatch:'',rotationPending:[]},data)
+  let data=await api('state',detailsOnly?{detailsOnly:true}:{})
+  if(id!==stamp)return
+  if(data.detailsOnly){
+   const same=data.catalogVersion && data.catalogVersion===state.catalogVersion &&
+    data.users.length===state.users.length && data.users.every((u,i)=>u.id===state.users[i].id)
+   if(!same)data=await api('state')
+   else {
+    data.users=data.users.map((u,i)=>({...state.users[i],...u}))
+    delete data.detailsOnly
+   }
+  }
+  if(id!==stamp || (background && dialog.open) || blocked(background))return
+  Object.assign(state,{rotationBatch:'',rotationPending:[],syncProgress:''},data)
+  if(data.machines)state.updatedAt=new Date().toLocaleTimeString('zh-CN',{hour12:false})
   for(const u of state.users)if(u.link)u.link=new URL(u.link,location.origin).href
   render()
  }finally{
   if(id===stamp)watchSync(id)
  }
 }
-// A rate change is saved before the panel updates. Show its status now
-// and refresh user traffic only after the background sync is complete.
-export function showLinkSync(){
- Object.assign(state,{linksPending:true,syncPending:true,syncError:''})
- if(location.hash==='#links')render()
- watchSync(++stamp)
+// Show a saved rate or topology change immediately. Refresh live traffic
+// once the task has finished updating the panels.
+export function showLinkSync(previousLinks,accepted){
+ Object.assign(state,{linksPending:true,syncPending:true,syncError:'',syncProgress:''})
+ if(previousLinks && location.hash==='#links')render(previousLinks)
+ watchSync(++stamp,accepted)
 }
 // Reflect an accepted rotation without waiting for another full panel scan.
 export function showRotation(batch,pending){

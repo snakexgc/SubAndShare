@@ -156,6 +156,19 @@ on('machineReset',button=>{
    invalidate()
    reload.disabled=true
    status.textContent='正在重置服务器…'
+   // Poll only the read-only status of this attempt. A late response must
+   // not overwrite an error or the preview for a new confirmation.
+   let waiting=true, timer=setTimeout(progress,2000)
+   async function progress(){
+    if(!waiting || !current())return
+    try{
+     const {reset}=await api('syncStatus',{detailsOnly:true,resetId:id})
+     if(waiting && current() && reset){
+      status.textContent=reset.phase+(reset.total>0?` · ${reset.completed} / ${reset.total}`:'')
+     }
+    }catch{} // Only the original reset request can confirm success or failure.
+    if(waiting && current())timer=setTimeout(progress,2000)
+   }
    try{
     const result=await api('machineReset',request)
     if(!current())return false
@@ -173,6 +186,9 @@ on('machineReset',button=>{
     status.textContent='请重新读取预览并核对剩余操作'
     form.querySelector('.fields').scrollTop=0
     throw new Error('未能确认重置完成，部分操作可能已执行。'+err.message)
+   }finally{
+    waiting=false
+    clearTimeout(timer)
    }
   }
  })

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 )
 
@@ -44,7 +45,19 @@ type Summary struct {
 	RotateMLKEM      bool   `json:"rotateMLKEM,omitempty"`
 	AutoRemark       bool   `json:"autoRemark,omitempty"`
 	members          string
+	shortIDs         []string
 	ExpiryTime       int64 `json:"expiryTime"`
+}
+
+// AllowsShortID checks a saved transit parameter without disclosing any
+// identifiers in the browser's inventory.
+func (s Summary) AllowsShortID(id string) bool {
+	return id != "" && slices.Contains(s.shortIDs, strings.ToLower(id))
+}
+
+// Some panel versions do not include the server-side list in their inventory.
+func (s Summary) AcceptsShortID(id string) bool {
+	return len(s.shortIDs) == 0 || slices.Contains(s.shortIDs, strings.ToLower(id))
 }
 
 type object = map[string]any
@@ -87,6 +100,7 @@ func List(ctx context.Context, api API) ([]Summary, error) {
 		s.Security, _ = stream["security"].(string)
 		if s.Security == "reality" {
 			reality, _ := stream["realitySettings"].(object)
+			s.shortIDs = oldShortIDs(reality)
 			client, _ := reality["settings"].(object)
 			s.RealityPublicKey = field(client, "publicKey")
 		}

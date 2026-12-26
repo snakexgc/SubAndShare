@@ -29,6 +29,27 @@ export function serverFolders(prefix, noun, columns, filtering) {
       ${folders.length > 1 ? `<button type="button" class="link" id="${prefix}-fold-all">${open ? '全部收起' : '全部展开'}</button>` : ''}`
   }
 
+  // A filter change can leave the same rows visible. Keep their DOM and
+  // focus, but still switch between normal and search folder preferences.
+  function reuseRows(groups) {
+    const parents = document.querySelectorAll(`#${prefix}-result .ib-parent`)
+    if (!groups.length || parents.length !== groups.length) return false
+    for (const [i,{machine,rows}] of groups.entries()) {
+      const parent = parents[i], next = parent.nextElementSibling
+      const current = next?.classList.contains('ib-children') ? next.rows : []
+      if (parent.dataset.machine !== machine.id || current.length !== rows.length ||
+          rows.some((r,j) => current[j].dataset.row !== String(r.id ?? r))) return false
+    }
+    for (const parent of parents) {
+      const button = parent.querySelector('[data-folder]')
+      if (!button) continue
+      const folded = closed().has(parent.dataset.machine)
+      button.setAttribute('aria-expanded',String(!folded))
+      parent.nextElementSibling.hidden = folded
+    }
+    return true
+  }
+
   document.addEventListener('click', ({target}) => {
     const button = target.closest(`#${prefix}-fold-all, #${prefix}-result [data-folder]`)
     if (!button) return
@@ -47,7 +68,7 @@ export function serverFolders(prefix, noun, columns, filtering) {
   })
 
   return {
-    group, overview,
+    group, overview, reuseRows,
     resetSearch: () => filtered.clear(),
     expand(id) { collapsed.delete(id); filtered.delete(id) }
   }

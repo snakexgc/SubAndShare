@@ -16,6 +16,23 @@ import (
 
 var errResetChanged = errors.New("服务器配置或关联授权已变化，请重新读取重置预览")
 
+// Display only. Destructive reset authorization never survives this request.
+type resetProgress struct {
+	machineID string
+	Phase     string `json:"phase"`
+	Completed int    `json:"completed"`
+	Total     int    `json:"total"`
+}
+
+func (s *server) reportReset(id, phase string, done, total int) {
+	s.resetProgress.Store(&resetProgress{id, phase, done, total})
+}
+
+type detachInventory struct {
+	client *panel.Client
+	rows   []inbound.Summary
+}
+
 // This snapshot lives only for the duration of the request. Never enqueue a
 // bulk delete: a panel can reuse an inbound ID after deleting its last row.
 type resetScope struct {
@@ -161,6 +178,10 @@ func (s *server) manageMachineReset(ctx context.Context, c *config, action strin
 	if action == "machineReset" && (req.ConfirmName == "" || req.ConfirmName != m.Name || req.Version == "") {
 		return nil, errors.New("请先预览并输入完整的服务器名称")
 	}
+	if action == "machineReset" {
+		s.reportReset(m.ID, "正在核对重置范围", 0, 0)
+		defer s.resetProgress.Store(nil)
+	}
 	p, err := s.verifiedPanel(ctx, *c, m.ID)
 	if err != nil {
 		return nil, err
@@ -177,13 +198,22 @@ func (s *server) manageMachineReset(ctx context.Context, c *config, action strin
 	}
 	// Check both sides before changing any profile. A native client delete
 	// removes every membership of that email, including any foreign mirrors.
+	// Reuse only this preflight's inventory. finishDetach independently
+	// rechecks each panel and membership immediately before retirement.
+	inventories := map[string]detachInventory{m.ID: {p, plan.rows}}
+	checked := 0
 	for _, u := range c.Users {
+		if len(plan.keys[u.ID]) == 0 {
+			continue
+		}
+		s.reportReset(m.ID, "正在核对用户授权", checked, len(plan.keys))
 		total := u.Carried
 		for _, key := range plan.keys[u.ID] {
-			if err := s.checkDetach(ctx, *c, u, key, &total); err != nil {
+			if err := s.checkDetach(ctx, *c, u, key, &total, inventories); err != nil {
 				return nil, fmt.Errorf("无法核对关联授权，未执行重置。%w", err)
 			}
 		}
+		checked++
 	}
 	index := slices.IndexFunc(c.Machines, func(v machine) bool { return v.ID == m.ID })
 	c.Machines[index].Traffic, _ = m.Traffic.sample(monthNow(), plan.rows)
@@ -212,6 +242,7 @@ func (s *server) manageMachineReset(ctx context.Context, c *config, action strin
 		}
 	}
 	// No destructive request beyond this point is persisted or replayed.
+	s.reportReset(m.ID, "正在核对入站并清理订阅源", 0, 0)
 	p, err = s.verifiedPanel(ctx, *c, m.ID)
 	if err != nil {
 		return nil, err
@@ -221,6 +252,7 @@ func (s *server) manageMachineReset(ctx context.Context, c *config, action strin
 	}
 	// 3x-ui rewrites routing when an inbound is removed. Restore the
 	// template first so those effects cannot invalidate our version check.
+	s.reportReset(m.ID, "正在恢复默认模板", 0, 0)
 	err = outbound.ResetTemplate(ctx, p, plan.template)
 	if err != nil && !errors.Is(err, outbound.ErrApplyUnconfirmed) {
 		return nil, err
@@ -232,6 +264,7 @@ func (s *server) manageMachineReset(ctx context.Context, c *config, action strin
 			return nil, saveErr
 		}
 	}
+	s.reportReset(m.ID, "正在清理入站", 0, 0)
 	if deleteErr := plan.removeListeners(ctx, p); deleteErr != nil {
 		return nil, deleteErr
 	}
@@ -249,13 +282,17 @@ func (s *server) manageMachineReset(ctx context.Context, c *config, action strin
 	return true, s.save(*c)
 }
 
-func (s *server) checkDetach(ctx context.Context, c config, u subscriber, key string, total *counter) error {
+func (s *server) checkDetach(ctx context.Context, c config, u subscriber, key string, total *counter, inventories map[string]detachInventory) error {
 	b := u.Panels[key]
-	p, err := s.verifiedPanel(ctx, c, b.MachineID)
-	if err != nil {
-		return err
+	inventory, cached := inventories[b.MachineID]
+	var err error
+	if !cached {
+		inventory.client, err = s.verifiedPanel(ctx, c, b.MachineID)
+		if err != nil {
+			return err
+		}
 	}
-	v, err := subscription.Get(ctx, p, b.Record)
+	v, err := subscription.Get(ctx, inventory.client, b.Record)
 	if b.Closing != nil && errors.Is(err, panel.ErrNotFound) {
 		return nil
 	}
@@ -268,11 +305,16 @@ func (s *server) checkDetach(ctx context.Context, c config, u subscriber, key st
 	if b.Closing == nil && !u.addUsage(total, key, counter{v.Up, v.Down}) {
 		return errors.New("无法结转已用流量，请核对用户的面板计数和倍率调整记录")
 	}
-	rows, err := inbound.List(ctx, p)
-	if err != nil {
-		return err
+	if !cached {
+		inventory.rows, err = inbound.List(ctx, inventory.client)
+		if err != nil {
+			return err
+		}
+		if inventories != nil {
+			inventories[b.MachineID] = inventory
+		}
 	}
-	if !slices.ContainsFunc(rows, func(r inbound.Summary) bool { return r.ID == b.IDs[0] && r.NodeID == 0 }) {
+	if !slices.ContainsFunc(inventory.rows, func(r inbound.Summary) bool { return r.ID == b.IDs[0] && r.NodeID == 0 }) {
 		return subscription.ErrDenied
 	}
 	return nil
@@ -282,21 +324,33 @@ func (s *server) checkDetach(ctx context.Context, c config, u subscriber, key st
 // routes. Unrelated entries are left running. The selected template itself
 // is restored from factory defaults in the foreground.
 func (s *server) finishDetach(ctx context.Context, c *config) error {
+	progress := s.resetProgress.Load()
+	completed := 0
 	for i := range c.Users {
 		u := &c.Users[i]
+		if len(c.DetachKeys[u.ID]) == 0 {
+			continue
+		}
+		if progress != nil {
+			s.reportReset(progress.machineID, "正在解除用户授权", completed, len(c.DetachKeys))
+		}
 		for _, key := range c.DetachKeys[u.ID] {
 			b, ok := u.Panels[key]
 			if !ok {
 				continue
 			}
 			total := u.Carried
-			if err := s.checkDetach(ctx, *c, *u, key, &total); err != nil {
+			if err := s.checkDetach(ctx, *c, *u, key, &total, nil); err != nil {
 				return err
 			}
 			if err := s.retire(ctx, c, u, key, b, false); err != nil {
 				return err
 			}
 		}
+		completed++
+	}
+	if progress != nil {
+		s.reportReset(progress.machineID, "正在同步关联路由", 0, 0)
 	}
 	if err := s.writeLinkRules(ctx, c); err != nil {
 		return err

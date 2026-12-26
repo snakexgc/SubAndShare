@@ -79,7 +79,7 @@ func (c config) syncing(u subscriber) bool {
 	if change := c.PendingInbound; change != nil {
 		return slices.ContainsFunc(c.edgesFor(u), change.affects)
 	}
-	return c.LinksPending && (c.PendingProfile == "" || c.PendingProfile == u.ProfileID)
+	return c.LinksPending && !c.LinkStages["verified:"+u.ID] && (c.PendingProfile == "" || c.PendingProfile == u.ProfileID)
 }
 
 type profileSummary struct {

@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"subandshare/internal/inbound"
@@ -42,12 +43,13 @@ func eligible(r inbound.Summary) bool {
 }
 
 type linkMachine struct {
-	ID             string            `json:"id"`
-	Targets        []string          `json:"targets"`
-	FirstInboundID int               `json:"firstInboundId"`
-	Error          string            `json:"error,omitempty"`
-	Rows           []inbound.Summary `json:"-"`
-	Revision       string            `json:"-"`
+	ID             string                 `json:"id"`
+	Targets        []string               `json:"targets"`
+	FirstInboundID int                    `json:"firstInboundId"`
+	Error          string                 `json:"error,omitempty"`
+	Rows           []inbound.Summary      `json:"-"`
+	Revision       string                 `json:"-"`
+	Snapshot       *outbound.LinkSnapshot `json:"-"`
 }
 
 func (m linkMachine) row(id int) (inbound.Summary, bool) {
@@ -103,19 +105,42 @@ func (c config) localLinks() linkInventory {
 
 func (s *server) linkInventory(ctx context.Context, c config) linkInventory {
 	v := c.localLinks()
+	v.Machines = make([]linkMachine, len(c.Machines))
+	// Bound concurrent template reads. Only access protected resources
+	// after checking the GUID, and keep failures local to their panel.
+	slots := make(chan struct{}, 8)
+	var wg sync.WaitGroup
+	for i, m := range c.Machines {
+		slots <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-slots }()
+			row := &v.Machines[i]
+			row.ID, row.Targets = m.ID, []string{}
+			p, err := s.verifiedPanel(ctx, c, m.ID)
+			if err != nil {
+				row.Error = err.Error()
+				return
+			}
+			var reads sync.WaitGroup
+			var rowsErr error
+			reads.Go(func() { row.Rows, rowsErr = inbound.List(ctx, p) })
+			targets, revision, snapshot, err := outbound.ReadLinkSnapshot(ctx, p)
+			reads.Wait()
+			if rowsErr != nil {
+				row.Error = rowsErr.Error()
+				return
+			}
+			row.Targets, row.Revision, row.Snapshot = targets, revision, snapshot
+			if err != nil {
+				row.Error = err.Error()
+			}
+		})
+	}
+	wg.Wait()
+	// Preserve deterministic versions regardless of response order.
 	hash := sha256.New()
-	for _, m := range c.Machines {
-		row := linkMachine{ID: m.ID, Targets: []string{}}
-		p, err := s.verifiedPanel(ctx, c, m.ID)
-		if err == nil {
-			row.Rows, err = inbound.List(ctx, p)
-		}
-		if err == nil {
-			row.Targets, row.Revision, err = outbound.LinkInventory(ctx, p)
-		}
-		if err != nil {
-			row.Error = err.Error()
-		}
+	for i := range v.Machines {
+		row := &v.Machines[i]
 		for _, r := range row.Rows {
 			if r.NodeID != 0 {
 				continue
@@ -131,7 +156,6 @@ func (s *server) linkInventory(ctx context.Context, c config) linkInventory {
 				fmt.Fprintf(hash, "/%d/%s/%t", r.ID, r.Tag, eligible(r))
 			}
 		}
-		v.Machines = append(v.Machines, row)
 	}
 	v.Version += fmt.Sprintf(".%x", hash.Sum(nil))
 	return v
@@ -214,19 +238,32 @@ func (s *server) manageLinks(ctx context.Context, c *config, action string, body
 		Version, ProfileID, Name string
 		Edges                    []linkEdge
 		DetailsOnly              bool
+		Background               bool
 	}
 	// A browser that lost a save response only needs the persisted
 	// profiles. Do not wait for remote inventories to confirm that write.
 	if action == "linksGet" && json.Unmarshal(body, &req) == nil && req.DetailsOnly {
 		return c.localLinks(), nil
 	}
+	if action == "linksSync" && len(body) != 0 && json.Unmarshal(body, &req) != nil {
+		return nil, errors.New("无效链路参数")
+	}
 	if action != "linksGet" && action != "linksSync" {
 		err := json.Unmarshal(body, &req)
 		if errors.Is(err, errMultiplier) {
 			return nil, err
 		}
-		local, remote, ok := strings.Cut(req.Version, ".")
-		if err != nil || !ok || len(remote) != sha256.Size*2 || local != c.localLinks().Version {
+		local, remote, full := strings.Cut(req.Version, ".")
+		if err != nil || local != c.localLinks().Version || full && (len(remote) != sha256.Size*2 || strings.Trim(remote, "0123456789abcdef") != "") {
+			return nil, errors.New("链路配置已变化，请刷新")
+		}
+		// These edits touch only local metadata. The local revision also
+		// covers profile assignments and outstanding invitations.
+		switch action {
+		case "linksCreate", "linksRename", "linksDelete":
+			return s.editProfile(c, action, req.ProfileID, req.Name)
+		}
+		if !full {
 			return nil, errors.New("链路配置已变化，请刷新")
 		}
 		if action == "linksSave" && !c.LinksPending && req.Edges != nil {
@@ -245,8 +282,6 @@ func (s *server) manageLinks(ctx context.Context, c *config, action string, body
 	switch action {
 	case "linksGet":
 		return v, nil
-	case "linksCreate", "linksRename", "linksDelete":
-		return s.editProfile(c, action, req.ProfileID, req.Name)
 	case "linksSave", "linksSync":
 	default:
 		return nil, errors.New("未知链路操作")
@@ -284,10 +319,11 @@ func (s *server) manageLinks(ctx context.Context, c *config, action string, body
 		// A repair within an interrupted global rotation must finish
 		// updating all users, including those in other profiles.
 		if c.LinksPending && c.PendingProfile == "" {
-			return true, s.syncAllLinks(ctx, c)
+			return true, s.startLinkSync(ctx, c, "", nil, req.Background)
 		}
-		return true, s.syncLinks(ctx, c, p.ID)
+		return true, s.startLinkSync(ctx, c, p.ID, nil, req.Background)
 	}
+	changed := false
 	for i, p := range c.Profiles {
 		if c.PendingProfile != "" && c.PendingProfile != p.ID {
 			continue
@@ -296,20 +332,28 @@ func (s *server) manageLinks(ctx context.Context, c *config, action string, body
 		if err != nil {
 			return nil, fmt.Errorf("规则「%s」：%w", p.Name, err)
 		}
+		changed = changed || !slices.Equal(p.Edges, edges)
 		c.Profiles[i].Edges = edges
 	}
-	return true, s.syncLinks(ctx, c, c.PendingProfile)
+	if changed {
+		// The first eligible transit may have moved, even on a profile
+		// with no subscribers yet. Persist the newly validated endpoints.
+		return true, s.startLinkSync(ctx, c, "", nil, req.Background)
+	}
+	return true, s.manualLinkSync(ctx, c, v, req.Background)
 }
 
 // Persist user identities before any panel changes. An interrupted operation
 // reuses the same email, UUID and subscription ID on the next synchronization.
-func (s *server) prepareUser(c *config, u *subscriber) error {
+func planBindings(c *config, u *subscriber) {
 	for _, e := range c.edgesFor(*u) {
 		if u.Pending == "删除" {
 			break
 		}
 		if _, ok := u.Panels[e.ID]; !ok {
-			u.Panels[e.ID] = newBinding(e.MachineID, e.InboundID, false, e.cross())
+			b := newBinding(e.MachineID, e.InboundID, false, e.cross())
+			b.Multiplier = e.rate()
+			u.Panels[e.ID] = b
 		}
 		if e.cross() {
 			if _, ok := u.Panels[e.hop()]; !ok {
@@ -317,28 +361,40 @@ func (s *server) prepareUser(c *config, u *subscriber) error {
 			}
 		}
 	}
-	return s.save(*c)
 }
 
 func newBinding(machineID string, inboundID int, transit, double bool) panelBinding {
 	return panelBinding{MachineID: machineID, IDs: []int{inboundID}, Record: newRecord(), UUID: subscription.NewUUID(), Creating: true, Transit: transit, Double: double}
 }
 
-func (s *server) syncAllLinks(ctx context.Context, c *config) error {
-	return s.syncLinks(ctx, c, "")
-}
+const linkBatchSize = 16
 
-func (s *server) syncLinks(ctx context.Context, c *config, profileID string) error {
+var errLinkQueued = errors.New("链路任务已在后台排队")
+
+func (s *server) startLinkSync(ctx context.Context, c *config, profileID string, verified map[string]bool, background bool) error {
 	c.LinksPending, c.PendingProfile = true, profileID
-	c.LinkStages = nil
+	c.LinkStages = make(map[string]bool)
+	work := 0
 	for i := range c.Users {
 		u := &c.Users[i]
-		if c.syncing(*u) && u.Pending == "" {
-			u.Pending = "链路同步"
+		if !c.syncing(*u) || u.Pending != "" {
+			continue
 		}
+		if verified[u.ID] || len(u.Panels) == 0 && len(c.edgesFor(*u)) == 0 {
+			c.LinkStages["verified:"+u.ID] = true
+			continue
+		}
+		u.Pending = "链路同步"
+		work += max(len(u.Panels), len(c.edgesFor(*u)))
 	}
 	if err := s.save(*c); err != nil {
 		return err
+	}
+	// Only callers that understand accepted/pending opt into asynchronous
+	// completion. The durable plan also resumes after a process restart.
+	if background && work >= linkBatchSize {
+		s.wakeSync()
+		return errLinkQueued
 	}
 	return s.finishLinkSync(ctx, c)
 }
@@ -378,7 +434,9 @@ func (s *server) applyLinks(ctx context.Context, c *config) error {
 	if c.LinksPending && c.Rotation == nil && c.LinkStages == nil {
 		c.LinkStages = make(map[string]bool)
 	}
-	// During topology changes, stop old entries before replacing any rules.
+	// A single durable plan covers all identities and former panels. Legacy
+	// pending work and individual edits can still need new bindings here.
+	changed := false
 	for i := range c.Users {
 		u := &c.Users[i]
 		if u.Pending == "" || c.LinkStages[u.ID] {
@@ -389,26 +447,44 @@ func (s *server) applyLinks(ctx context.Context, c *config) error {
 		for _, b := range u.Panels {
 			if !slices.Contains(c.LinkMachines, b.MachineID) {
 				c.LinkMachines = append(c.LinkMachines, b.MachineID)
+				changed = true
 			}
 		}
-		if err := s.prepareUser(c, u); err != nil {
+		before := len(u.Panels)
+		planBindings(c, u)
+		changed = changed || before != len(u.Panels)
+	}
+	if changed {
+		if err := s.save(*c); err != nil {
 			return err
 		}
-		if err := s.stageUser(ctx, c, u); err != nil {
+	}
+	// Stage only idempotent operations in batches. Identity replacement,
+	// billing boundaries, retiring and resetting retain their own checkpoints.
+	progress := new(linkProgress)
+	for i := range c.Users {
+		u := &c.Users[i]
+		if u.Pending == "" || c.LinkStages[u.ID] {
+			continue
+		}
+		if err := s.stageUser(ctx, c, u, progress); err != nil {
 			u.LastError = err.Error()
 			return err
 		}
 		if c.LinkStages != nil {
 			c.LinkStages[u.ID] = true
-			if err := s.save(*c); err != nil {
-				return err
-			}
+		}
+	}
+	if progress.count > 0 {
+		if err := s.save(*c); err != nil {
+			return err
 		}
 	}
 	if err := s.writeLinkRules(ctx, c); err != nil {
 		return err
 	}
 	c.LinkMachines = nil
+	progress = new(linkProgress)
 	for i := 0; i < len(c.Users); {
 		u := &c.Users[i]
 		if u.Pending == "" {
@@ -419,19 +495,66 @@ func (s *server) applyLinks(ctx context.Context, c *config) error {
 			c.Users = slices.Delete(c.Users, i, i+1)
 		} else {
 			for _, e := range c.edgesFor(*u) {
-				if err := s.putBinding(ctx, c, u, e.ID, u.native(e, e.ID, u.Capped)); err != nil {
+				key := "enabled:" + ruleTag(e, *u)
+				if err := s.putBinding(ctx, c, u, e.ID, u.native(e, e.ID, u.Capped), progress, c.LinkStages[key]); err != nil {
 					u.LastError = err.Error()
 					return err
 				}
+				if c.LinkStages != nil {
+					c.LinkStages[key] = true
+					if err := progress.step(s, c); err != nil {
+						return err
+					}
+				}
+			}
+			for _, e := range c.edgesFor(*u) {
+				delete(c.LinkStages, "enabled:"+ruleTag(e, *u))
+				delete(c.LinkStages, ruleTag(e, *u))
 			}
 			u.Pending, u.LastError = "", ""
 			i++
 		}
-		if err := s.save(*c); err != nil {
-			return err
-		}
+	}
+	// finishLinkSync commits the remaining completions and clears the plan
+	// together. An individual edit has no enclosing transaction.
+	if c.LinkStages == nil {
+		return s.save(*c)
 	}
 	return nil
+}
+
+// A GUID check is shared only within one short batch and phase. Each
+// credential is still checked separately before and after panel mutations.
+type linkProgress struct {
+	count   int
+	panels  map[string]*panel.Client
+	until   time.Time
+	resumed map[string]*quotaPanel
+}
+
+func (p *linkProgress) client(ctx context.Context, s *server, c config, id string) (*panel.Client, error) {
+	if time.Now().After(p.until) {
+		p.panels = make(map[string]*panel.Client)
+		p.until = time.Now().Add(2 * time.Second)
+	}
+	if client := p.panels[id]; client != nil {
+		return client, nil
+	}
+	client, err := s.verifiedPanel(ctx, c, id)
+	if err == nil {
+		p.panels[id] = client
+	}
+	return client, err
+}
+
+func (p *linkProgress) step(s *server, c *config) error {
+	p.count++
+	if p.count < linkBatchSize {
+		return nil
+	}
+	p.count = 0
+	clear(p.panels)
+	return s.save(*c)
 }
 
 func (s *server) pauseEntries(ctx context.Context, c *config, u *subscriber) error {
@@ -476,7 +599,7 @@ func (s *server) pauseEntries(ctx context.Context, c *config, u *subscriber) err
 	return nil
 }
 
-func (s *server) stageUser(ctx context.Context, c *config, u *subscriber) error {
+func (s *server) stageUser(ctx context.Context, c *config, u *subscriber, progress *linkProgress) error {
 	// Do not install new routes or enable any client until all entries
 	// are paused and any personal credential replacement has completed.
 	if err := s.pauseEntries(ctx, c, u); err != nil {
@@ -529,22 +652,22 @@ func (s *server) stageUser(ctx context.Context, c *config, u *subscriber) error 
 		if e.cross() {
 			k := e.hop()
 			x := u.native(e, k, u.Capped)
-			if err := s.putBinding(ctx, c, u, k, x); err != nil {
+			if err := s.putBinding(ctx, c, u, k, x, progress, false); err != nil {
 				return err
 			}
 			if err := s.refreshTransit(ctx, *c, u, e); err != nil {
 				return err
 			}
-			if err := s.save(*c); err != nil {
-				return err
-			}
 		}
 		x := u.native(e, e.ID, true)
-		if err := s.putBinding(ctx, c, u, e.ID, x); err != nil {
+		if err := s.putBinding(ctx, c, u, e.ID, x, progress, false); err != nil {
 			return err
 		}
 		if c.LinkStages != nil {
 			c.LinkStages[ruleTag(e, *u)] = true
+		}
+		if err := progress.step(s, c); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -593,11 +716,12 @@ func (s *server) refreshTransit(ctx context.Context, c config, u *subscriber, e 
 			target, ok := parseTarget(candidate)
 			// Editing an inbound preserves the keys. A cached URL can
 			// match those keys while still advertising the previous port.
-			if c.PendingInbound != nil && row.ShareAddrStrategy == "custom" &&
+			if row.ShareAddrStrategy == "custom" && row.ShareAddr != "" &&
 				(target.port != row.Port || canonicalHost(target.host) != canonicalHost(row.ShareAddr)) {
 				continue
 			}
-			if parseErr == nil && parsed.User != nil && parsed.User.Username() == b.UUID && parsed.Query().Get("flow") == "xtls-rprx-vision" && ok && target.matches(row) {
+			if parseErr == nil && parsed.User != nil && parsed.User.Username() == b.UUID && parsed.Query().Get("flow") == "xtls-rprx-vision" &&
+				ok && target.matches(row) && row.AcceptsShortID(parsed.Query().Get("sid")) {
 				link = candidate
 				break
 			}
@@ -605,14 +729,27 @@ func (s *server) refreshTransit(ctx context.Context, c config, u *subscriber, e 
 		if link == "" {
 			return errors.New("无法核对中转账号的分享链接")
 		}
-		b.Outbound, err = relay.Outbound(link, ruleTag(e, *u))
+		next, err := relay.Outbound(link, ruleTag(e, *u))
 		if err != nil {
 			return err
 		}
+		// The panel may pick a different valid short ID on each read.
+		// Keep the previous choice only if the listener still advertises it.
+		previous := relaySettings(b.Outbound)
+		if sid, _ := previous["shortId"].(string); row.AllowsShortID(sid) {
+			relaySettings(next)["shortId"] = sid
+		}
+		b.Outbound = next
 		b.TransitBlocked = false
 		u.Panels[k] = b
 	}
 	return nil
+}
+
+func relaySettings(out map[string]any) map[string]any {
+	stream, _ := out["streamSettings"].(map[string]any)
+	settings, _ := stream["realitySettings"].(map[string]any)
+	return settings
 }
 
 func ruleTag(e linkEdge, u subscriber) string { return "sas-link-" + e.ID + "-" + u.ID }

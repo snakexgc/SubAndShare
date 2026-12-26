@@ -20,6 +20,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -41,6 +42,7 @@ type server struct {
 	observed      map[subscription.Record]counter // last verified raw usage, guarded by pool
 	shareSlots    chan struct{}
 	syncRequested chan struct{}
+	resetProgress atomic.Pointer[resetProgress]
 }
 
 func newServer(v *vault) *server {
@@ -114,11 +116,13 @@ func (s *server) api(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "请求过大或格式错误")
 		return
 	}
-	// Probing a batch of proxies or previewing a feed can take a while.
-	// These calls use a private config snapshot and never write it back.
+	// Pure reads use a private config snapshot. A slow panel must not
+	// block unrelated writes, and the session may expire during a read.
+	readOnly := false
 	switch action {
 	case "outboundList", "outboundGet", "outboundExport", "outboundTest", "outboundSourceList", "outboundSourcePreview",
-		"state", "linksGet", "syncStatus", "inboundRotateCheck":
+		"state", "linksGet", "syncStatus", "inboundRotateCheck", "inboundGet", "inboundAdvanced", "machineTest", "machineResetPreview":
+		readOnly = true
 	default:
 		s.write.Lock()
 		defer s.write.Unlock()
@@ -130,6 +134,30 @@ func (s *server) api(w http.ResponseWriter, r *http.Request) {
 		fail(w, 401, "请重新登录")
 		return
 	}
+	if action == "syncStatus" {
+		pending, err := s.syncStatus()
+		if err != nil {
+			fail(w, 500, "无法读取配置")
+			return
+		}
+		var req struct {
+			DetailsOnly bool
+			ResetID     string
+		}
+		if json.Unmarshal(body, &req) == nil && req.DetailsOnly {
+			progress := s.resetProgress.Load()
+			if progress != nil && progress.machineID != req.ResetID {
+				progress = nil
+			}
+			respond(w, 200, struct {
+				pendingSnapshot
+				Reset *resetProgress `json:"reset,omitempty"`
+			}{pending, progress})
+		} else {
+			respond(w, 200, pending.Pending)
+		}
+		return
+	}
 	c, err := s.load()
 	if err != nil {
 		fail(w, 500, "无法读取配置")
@@ -138,7 +166,15 @@ func (s *server) api(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
 	defer cancel()
 	data, err := s.manage(ctx, &c, action, body)
+	if readOnly && !s.isAdmin(r) {
+		fail(w, 401, "请重新登录")
+		return
+	}
 	if err != nil {
+		if errors.Is(err, errLinkQueued) {
+			respond(w, http.StatusAccepted, jsonObj{"accepted": true, "pending": true})
+			return
+		}
 		if errors.Is(err, errSaved) {
 			respond(w, 400, jsonObj{"error": err.Error(), "pending": true})
 			return

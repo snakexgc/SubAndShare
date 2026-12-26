@@ -72,6 +72,10 @@ func (u subscriber) addUsage(total *counter, key string, raw counter) bool {
 }
 
 func (s *server) currentUsage(ctx context.Context, c config, u subscriber) (counter, error) {
+	return s.sampledUsage(ctx, c, u, nil)
+}
+
+func (s *server) sampledUsage(ctx context.Context, c config, u subscriber, samples map[string]*quotaPanel) (counter, error) {
 	total := u.Carried
 	var failures []error
 	for key, b := range u.Panels {
@@ -92,6 +96,19 @@ func (s *server) currentUsage(ctx context.Context, c config, u subscriber) (coun
 				return total, subscription.ErrDenied
 			}
 			continue
+		}
+		if q := samples[b.MachineID]; q != nil {
+			if q.unavailable != nil {
+				failures = append(failures, q.unavailable)
+				continue
+			}
+			if v, ok := q.view(b); ok && v.Enable && v.Total == b.rawLimit(u.Desired.Total) && v.ExpiryTime == u.Desired.ExpiryTime {
+				raw, prior := counter{v.Up, v.Down}, s.lastUsage(b)
+				if raw.Up >= prior.Up && raw.Down >= prior.Down && u.addUsage(&total, key, raw) {
+					s.rememberUsage(b.Record, raw)
+					continue
+				}
+			}
 		}
 		m, _ := c.machine(b.MachineID)
 		p, err := s.verifiedPanel(ctx, c, b.MachineID)
@@ -169,15 +186,29 @@ func (s *server) resetPanels(ctx context.Context, c *config, u *subscriber) erro
 // since no panel sees another panel's traffic. Never rely on a subscription
 // refresh to revoke credentials already imported by a client.
 func (s *server) monitor(ctx context.Context) {
+	// Do not queue an accepted rate edit behind an unrelated panel's slow
+	// read. Wakeups coalesce on syncRequested. retryPending obtains the
+	// writer lock and reloads the current plan before acting on each one.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-s.syncRequested:
+				s.retryPending(ctx)
+			}
+		}
+	}()
 	t := time.NewTicker(30 * time.Second)
 	defer t.Stop()
 	s.reconcile(ctx)
 	for {
 		select {
 		case <-ctx.Done():
+			<-done
 			return
-		case <-s.syncRequested:
-			s.retryPending(ctx)
 		case <-t.C:
 			s.reconcile(ctx)
 		}
@@ -197,27 +228,40 @@ func (s *server) reconcile(ctx context.Context) {
 		}
 	}
 	s.pruneUsage(snapshot)
+	samples := quotaPanels(snapshot, monthNow())
+	s.sampleTraffic(ctx, snapshot, samples)
 	for _, u := range snapshot.Users {
 		if ctx.Err() != nil {
 			return
 		}
-		if !u.Desired.Enable || u.Pending != "" || snapshot.PendingInbound == nil && snapshot.syncing(u) {
+		if !canPollQuota(snapshot, u) {
 			continue
 		}
-		if u.Month >= monthNow() && !u.Capped {
-			if u.Desired.Total == 0 {
+		if u.Month >= monthNow() {
+			if u.Capped {
+				if !confirmedStopped(snapshot, u, samples) {
+					s.enforce(ctx, u)
+				}
+				continue
+			}
+			limit := u.Desired.Total
+			if limit == 0 {
 				continue
 			}
 			sub, cancel := context.WithTimeout(ctx, 20*time.Second)
-			total, _ := s.currentUsage(sub, snapshot, u)
+			total, err := s.sampledUsage(sub, snapshot, u, samples)
+			// Recheck the final 1% against live per-client counters. A
+			// suspected overrun is always rechecked by enforce under lock.
+			if err == nil && !total.spent(limit) && total.spent(limit-limit/100) {
+				total, _ = s.currentUsage(sub, snapshot, u)
+			}
 			cancel()
-			if !total.spent(u.Desired.Total) {
+			if !total.spent(limit) {
 				continue
 			}
 		}
 		s.enforce(ctx, u)
 	}
-	s.pollServerTraffic(ctx, snapshot)
 }
 
 func (s *server) enforce(ctx context.Context, prior subscriber) {

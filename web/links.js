@@ -1,4 +1,4 @@
-import {api, state, esc, icon, on, modal, confirmAction, refresh, showLinkSync, toast} from './ui.js'
+import {api, state, esc, icon, on, modal, confirmAction, refresh, showLinkSync, keepSnapshot, toast, inboundKey} from './ui.js'
 import {mountGlobalLinks} from './global-links.js'
 
 let entryFilter = ''
@@ -25,8 +25,6 @@ const key = e => JSON.stringify([e.machineId,e.inboundId,e.exitId,e.outboundTag]
 const sameDetails = (a,b) => a.length === b.length && a.every((e,i) =>
   key(e) === key(b[i]) && (e.nodeName || '') === (b[i].nodeName || '') && rate(e) === rate(b[i]) &&
   !!e.nameOverride === !!b[i].nameOverride && !!e.rateOverride === !!b[i].rateOverride)
-const matchSource = (e,r) => e.machineId === r.machineId && e.inboundId === r.id
-const matchTarget = (e,t) => e.exitId === t.exitId && e.outboundTag === t.outboundTag
 const label = r => r.remark || r.tag || '入站 #' + r.id
 const allowedTag = t => !/^blocked$/i.test(t.trim()) && !t.startsWith('sas-link-')
 function unavailable(r) {
@@ -121,7 +119,7 @@ function bindSort(list, drop) {
   }
 }
 
-export async function mountLinks() {
+export async function mountLinks(previousLinks) {
   const root = document.querySelector('#links')
   if (!root) return
   const filter = entryFilter
@@ -140,17 +138,46 @@ export async function mountLinks() {
     }
     modes.querySelector('span').textContent = dirty ? '请先保存或撤销更改，再切换视图。' : ''
   }
-  async function load() {
+  // Close the old editor synchronously after a confirmed write. A slow
+  // reload must never leave a writable draft that will be thrown away.
+  async function saved(previous, pending = false, accepted = false) {
+    const reuse = previous && root.isConnected && location.hash === '#links'
+    if (pending) showLinkSync(reuse && previous,accepted)
+    else keepSnapshot()
+    if (reuse) {
+      if (!pending) await load(previous)
+      return
+    }
+    view.innerHTML = '<div class="empty" role="status">已保存，正在刷新链路规则…</div>'
+    try { await refresh() }
+    catch {
+      toast('保存已完成，暂时无法刷新页面。')
+      view.innerHTML = '<div class="empty">暂时无法读取已保存的规则。<button data-action="refresh">重新读取</button></div>'
+    }
+  }
+
+  async function load(previous) {
     controls(false)
     view.innerHTML = '<div class="empty" role="status">正在读取链路规则…</div>'
     const content = view.firstElementChild
+    const profiles = state.profiles
     try {
-      const data = await api('linksGet',globalMode ? {detailsOnly:true} : {})
+      const data = await api('linksGet',globalMode || previous ? {detailsOnly:true} : {})
+      if (previous && profiles === state.profiles) {
+        state.profiles = data.profiles.map(({edges,...summary}) => summary)
+      }
       if (!content.isConnected) return
+      if (previous && !globalMode) {
+        // Keep the original panel revision. Topology writes must still
+        // compare it with a fresh inventory before changing any grants.
+        data.machines = previous.machines
+        const separator = previous.version.indexOf('.')
+        if (separator >= 0) data.version += previous.version.slice(separator)
+      }
       content.removeAttribute('role')
       content.className = ''
-      if (globalMode) mountGlobalLinks(content,data,controls)
-      else profilePicker(content,data,filter,controls)
+      if (globalMode) mountGlobalLinks(content,data,controls,pending => saved(data,pending))
+      else profilePicker(content,data,filter,controls,saved)
     } catch (err) {
       const message = err.status ? err.message : '暂时无法读取链路规则，请检查连接。'
       content.innerHTML = `<span role="alert">${esc(message)}</span> <button data-action="refresh">重新读取</button>`
@@ -162,10 +189,10 @@ export async function mountLinks() {
     globalMode = button.dataset.mode === 'global'
     load()
   }
-  await load()
+  await load(previousLinks)
 }
 
-function profilePicker(root, data, filter, onDirty) {
+function profilePicker(root, data, filter, onDirty, reload) {
   const {version,profiles} = data
   root.innerHTML = `<div class="lk-bar lk-profiles">
     <label>当前规则<select name="profileId" aria-describedby="lk-scope">
@@ -213,7 +240,7 @@ function profilePicker(root, data, filter, onDirty) {
         <button data-action="create">${icon('plus')}添加服务器</button></div>`
       return
     }
-    editor(graph, data, filter, profile, controls)
+    editor(graph, data, filter, profile, controls, reload)
   }
 
   function editName(create) {
@@ -221,6 +248,7 @@ function profilePicker(root, data, filter, onDirty) {
       title:create ? '新增链路规则' : '重命名链路规则', submit:create ? '创建规则' : '保存名称',
       body:`<label>规则名称<input name="profileName" required autocomplete="off" placeholder="1 至 64 个字符" value="${create?'':esc(profile.name)}"></label>
         <p class="hint">${create?'新规则没有节点。创建后请连接入站和出站，再保存并应用。':'重命名后，已有用户和邀请仍使用这套规则。'}</p>`,
+      afterSave:() => reload(data),
       onSubmit:async f => {
         const name = f.elements.profileName.value.trim()
         if (!name || Array.from(name).length > 64) throw new Error('请填写 1 至 64 个字符的规则名称')
@@ -239,20 +267,23 @@ function profilePicker(root, data, filter, onDirty) {
       await api('linksDelete',{version,profileId:profile.id})
       activeProfileId = 'default'
       return '已删除链路规则'
-    })
+    }, () => reload(data))
   select(data.pendingProfile || activeProfileId)
 }
 
-function editor(root, data, filter, profile, controls) {
-  const machines = state.machines.map((m,i) => ({
-    ...m, ...data.machines.find(x => x.id === m.id), color:i%6
-  }))
-  const machine = id => machines.find(x => x.id === id)
+function editor(root, data, filter, profile, controls, reload) {
+  const inventory = new Map(data.machines.map(m => [m.id,m]))
+  const machines = state.machines.map((m,i) => ({...m, ...inventory.get(m.id), color:i%6}))
+  const byId = new Map(machines.map(m => [m.id,m]))
+  const machine = id => byId.get(id)
   const sources = state.inbounds.filter(r => !r.nodeId)
   const targets = machines.flatMap(m => (m.targets || []).filter(allowedTag).map(outboundTag => ({exitId:m.id,outboundTag})))
-  const sourceOf = e => sources.find(r => matchSource(e,r))
-  const targetOf = e => targets.find(t => matchTarget(e,t))
-  const hop = id => sources.find(r => r.machineId === id && r.id === machine(id)?.firstInboundId)
+  const targetKey = t => JSON.stringify([t.exitId,t.outboundTag])
+  const sourceIndex = new Map(sources.map((r,i) => [inboundKey(r),i]))
+  const targetIndex = new Map(targets.map((t,i) => [targetKey(t),i]))
+  const sourceOf = e => sources[sourceIndex.get(inboundKey({machineId:e.machineId,id:e.inboundId}))]
+  const targetOf = e => targets[targetIndex.get(targetKey(e))]
+  const hop = id => sources[sourceIndex.get(inboundKey({machineId:id,id:machine(id)?.firstInboundId}))]
   const defaults = new Map((data.globalLinks || []).map(e => [key(e),e]))
   const shared = e => defaults.get(key(e)) || {nodeName:'',multiplier:defaultRate(e)}
   const original = (profile.edges || []).map(({machineId,inboundId,exitId,outboundTag,nodeName='',multiplier,nameOverride,rateOverride}) =>
@@ -265,14 +296,14 @@ function editor(root, data, filter, profile, controls) {
   function inbound(r) {
     const reason = machine(r.machineId).error ? '无法读取服务器' : unavailable(r)
     const name = machine(r.machineId).name+' / '+label(r)+' · '+r.port
-    return `<button class="lk-node lk-in" data-source="${sources.indexOf(r)}" aria-pressed="false"
+    return `<button class="lk-node lk-in" data-source="${sourceIndex.get(inboundKey(r))}" aria-pressed="false"
         title="${esc(name+(reason?' · '+reason:''))}" aria-label="${esc(name)}" ${reason?'disabled':''}>
       ${icon('inbound')}<span><strong>${esc(label(r))}</strong><small>${reason || '端口 '+r.port}</small></span>
     </button>`
   }
   function outbound(t) {
     const m = machine(t.exitId)
-    return `<button class="lk-node lk-out" data-target="${targets.indexOf(t)}" aria-label="${esc(m.name+' / '+t.outboundTag)}">
+    return `<button class="lk-node lk-out" data-target="${targetIndex.get(targetKey(t))}" aria-label="${esc(m.name+' / '+t.outboundTag)}">
       ${icon('outbound')}<span><strong>${esc(t.outboundTag)}</strong><small>${esc(m.name)}</small></span>
       <i class="lk-toggle"></i></button>`
   }
@@ -323,11 +354,11 @@ function editor(root, data, filter, profile, controls) {
   const list = find('.lk-items')
   const inputButtons = all('[data-source]')
   const outputs = all('[data-target]')
-  const buttonFor = r => find(`[data-source="${sources.indexOf(r)}"]`)
+  const sourceButtons = new Map(inputButtons.map(b => [sources[b.dataset.source],b]))
+  const targetButtons = new Map(outputs.map(b => [targets[b.dataset.target],b]))
   const canLink = t => selected && (selected.machineId === t.exitId || machine(t.exitId).firstInboundId>0)
   const visible = e => !filter || e.machineId === filter
   const positions = () => edges.map((_,i) => i).filter(i => visible(edges[i]))
-  const edgesFor = r => edges.filter(e => matchSource(e,r))
   const invalidName = name => Array.from(name).length > 64 || /[\p{Cc}\u2028\u2029]/u.test(name)
   function fieldMode(e,i,isName) {
     const custom = isName ? e.nameOverride : e.rateOverride
@@ -339,10 +370,10 @@ function editor(root, data, filter, profile, controls) {
       `<span class="lk-follow" title="${title}">跟随统一</span>`
   }
 
-  function showList() {
+  function showList(indices = positions(), start = 0, end = indices.length) {
     let missing = false
-    const indices = positions()
-    const items = indices.map((i,index) => {
+    const items = indices.slice(start,end).map((i,offset) => {
+      const index = start + offset
       const e = edges[i]
       const r = sourceOf(e), first = hop(e.exitId)
       const invalid = !r || unavailable(r) || !targetOf(e) || (cross(e) && !first)
@@ -375,7 +406,15 @@ function editor(root, data, filter, profile, controls) {
     }).join('')
     find('.lk-list summary').textContent = '链路明细（'+indices.length+'） · 节点名称、倍率与排序'
     find('.lk-list p span').textContent = filter ? '筛选时仅调整可见节点，序号为完整列表中的位置。' : ''
-    list.innerHTML = items || '<div class="hint">暂无连线。选择入站和出站来创建节点。</div>'
+    if (start === 0 && end === indices.length) {
+      list.innerHTML = items || '<div class="hint">暂无连线。选择入站和出站来创建节点。</div>'
+    } else {
+      const range = document.createRange()
+      range.setStart(list,start)
+      range.setEnd(list,end)
+      range.deleteContents()
+      range.insertNode(range.createContextualFragment(items))
+    }
     if (missing) find('.lk-list').open = true
   }
 
@@ -389,22 +428,18 @@ function editor(root, data, filter, profile, controls) {
     find('[data-op=undo]').disabled = !dirty
   }
 
-  function update() {
-    updateControls()
+  function updateSelection() {
+    const connected = new Set(edges.filter(e => sourceOf(e) === selected).map(targetOf))
     find('[data-op=cancel]').hidden = !selected
     find('.lk-guide span').textContent = selected?
       `已选「${label(selected)}」 · 点击出站连接或断开，可多选。`:'点击入站，再选择出站。也可从入站拖到出站。'
-    for (const el of all('.lk-row')) {
-      el.classList.toggle('lk-filtered',filter!=='' && machines[el.dataset.machine].id!==filter)
-    }
     for (const b of inputButtons) {
       const r = sources[b.dataset.source]
       b.setAttribute('aria-pressed',selected===r)
-      b.classList.toggle('lk-linked',!!edgesFor(r).length)
     }
     for (const b of outputs) {
       const t = targets[b.dataset.target]
-      const active = selected && edgesFor(selected).some(e => matchTarget(e,t))
+      const active = selected && connected.has(t)
       const relay = selected && selected.machineId !== t.exitId
       const info = !selected?'先选择入站':active?'点击断开':!canLink(t)?'首个入站不可用，无法中转':
         relay?'跨机中转 · 默认 2 倍流量':'本机出站 · 默认 1 倍流量'
@@ -413,8 +448,28 @@ function editor(root, data, filter, profile, controls) {
       b.setAttribute('aria-pressed',!!active)
       b.classList.toggle('lk-unavailable',!!selected && b.disabled)
       b.querySelector('.lk-toggle').innerHTML = !selected?'':active?'<svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12l5 5L20 6"/></svg>':b.disabled?'':icon('plus')
-      b.querySelector('small').textContent = b.disabled && selected?'首个入站不可用':machine(t.exitId).name
+      const caption = b.querySelector('small')
+      const text = b.disabled && selected?'首个入站不可用':machine(t.exitId).name
+      if (caption.textContent !== text) caption.textContent = text
     }
+  }
+
+  function selectSource(r) {
+    selected = r
+    updateSelection()
+    for (const wire of all('[data-wire]')) {
+      wire.classList.toggle('lk-dim', !!selected && sourceOf(edges[wire.dataset.wire]) !== selected)
+    }
+  }
+
+  function update() {
+    updateControls()
+    for (const el of all('.lk-row')) {
+      el.classList.toggle('lk-filtered',filter!=='' && machines[el.dataset.machine].id!==filter)
+    }
+    const connected = new Set(edges.map(sourceOf))
+    for (const [source,button] of sourceButtons) button.classList.toggle('lk-linked',connected.has(source))
+    updateSelection()
     showList()
     draw()
   }
@@ -444,7 +499,7 @@ function editor(root, data, filter, profile, controls) {
       const r = sourceOf(e), t = targetOf(e)
       if (!visible(e) || !r || !t) return
       const style = (cross(e)?'lk-cross ':'')+(selected && selected!==r?'lk-dim':'')
-      wire(buttonFor(r),outputs[targets.indexOf(t)],machine(e.machineId).color,style,i)
+      wire(sourceButtons.get(r),targetButtons.get(t),machine(e.machineId).color,style,i)
     })
     find('.lk-wires').innerHTML = paths.join('')
   }
@@ -470,9 +525,15 @@ function editor(root, data, filter, profile, controls) {
   function reorder(indices, from, to) {
     // Keep filtered-out paths in their original slots.
     const ordered = indices.map(j => edges[j])
+    const wires = all('[data-wire]').map(w => [w, edges[w.dataset.wire]])
     ordered.splice(to, 0, ...ordered.splice(from, 1))
     indices.forEach((j,k) => { edges[j] = ordered[k] })
-    update()
+    // The endpoints stay put. Only the click targets and the rows within
+    // the moved range need new indices, including under a server filter.
+    const index = new Map(edges.map((e,i) => [e,i]))
+    for (const [wire,edge] of wires) wire.dataset.wire = index.get(edge)
+    updateControls()
+    showList(indices, Math.min(from,to), Math.max(from,to)+1)
   }
 
   bindSort(list, (from, to) => reorder(positions(), from, to))
@@ -514,10 +575,19 @@ function editor(root, data, filter, profile, controls) {
       '按各套规则已保存的连线，重新核对所有用户的入口、中转账号和路由规则。'
     const message = sync ? syncMessage :
       `「${esc(profile.name)}」${change}。保存后共 ${edges.length} 个节点，适用于 ${profile.userCount} 位用户和 ${profile.inviteCount} 份待使用邀请。${adjusted?'新倍率在同步完成后生效。以同步时的实际流量读数为界，此前的用量仍按原倍率计算。':''}${removed?'移除的节点将停止服务。':''}`
-    let verify = false, pending = false
+    let verify = false, pending = false, accepted = false
     confirmAction(sync?'重新同步链路':'应用链路规则',message,sync?'重新同步':'保存并应用',async form => {
-      if (sync) await api('linksSync')
-      else if (verify) {
+      if (sync) {
+        try {
+          const result = await api('linksSync',{background:true})
+          pending = result?.pending
+          accepted = result?.accepted
+        } catch (err) {
+          if (!err.pending) throw err
+          pending = true
+          return err.message
+        }
+      } else if (verify) {
         // A dropped response may mean the change is already committed.
         // Recheck the entire ordered profile without submitting it again.
         let current
@@ -531,10 +601,16 @@ function editor(root, data, filter, profile, controls) {
       } else {
         try {
           const result = await api('linksSave',{version:data.version,profileId:profile.id,
+            background:!!(added || removed),
             edges:edges.map(e => e.multiplier == null ? e : {...e,multiplier:rate(e)})})
           pending = result?.pending
+          accepted = result?.accepted
         } catch (err) {
-          if (err.pending || err.status >= 400 && err.status < 500) throw err
+          if (err.pending) {
+            pending = true
+            return err.message
+          }
+          if (err.status >= 400 && err.status < 500) throw err
           verify = true
           form.querySelector('[type=submit]').dataset.next = '核对保存结果'
           throw new Error('未收到保存确认。草稿已保留，请先核对保存结果，无需重复提交。')
@@ -543,10 +619,11 @@ function editor(root, data, filter, profile, controls) {
       if (pending) return '链路规则已保存，正在后台同步。完成后请刷新客户端订阅。'
       if (adjusted && !added && !removed && !renamed && !reordered) return '流量倍率已更新，仅影响后续用量'
       return sync ? '已同步链路规则' : '已保存链路规则，请在客户端刷新订阅'
-    },async() => {
-      if (pending) return showLinkSync()
-      try { await refresh() }
-      catch { toast('链路规则已保存，但页面刷新失败。请在恢复连接后刷新页面。') }
+    },() => {
+      // A 202 response confirms persistence only. Poll the local task and
+      // refresh traffic/inventory once the new grants are actually applied.
+      const full = !accepted && (sync || added || removed || data.pending)
+      return reload(full ? null : data,pending,accepted)
     })
   }
   find('select').onchange = e => {
@@ -594,15 +671,15 @@ function editor(root, data, filter, profile, controls) {
     if (d.op === 'undo') {
       edges = original.slice()
       detached.clear()
-    } else if (d.op === 'cancel') selected = null
-    else if (d.source != null) selected = selected === sources[d.source] ? null : sources[d.source]
+    } else if (d.op === 'cancel') return selectSource(null)
+    else if (d.source != null) return selectSource(selected === sources[d.source] ? null : sources[d.source])
     else if (d.target != null) return connect(targets[d.target])
     else if (d.move) return moveNode(Number(d.index),d.move)
     else if (d.remove != null || d.wire != null) disconnect(Number(d.remove ?? d.wire))
     update()
   }
   root.onkeydown = e => {
-    if (e.key === 'Escape') { selected = null; update() }
+    if (e.key === 'Escape' && selected) selectSource(null)
   }
   board.onpointerdown = e => {
     const source = e.target.closest('[data-source]')
@@ -613,8 +690,7 @@ function editor(root, data, filter, profile, controls) {
       if (!dragging) {
         if (Math.hypot(ev.clientX-e.clientX,ev.clientY-e.clientY)<6) return
         dragging = true
-        selected = sources[source.dataset.source]
-        update()
+        selectSource(sources[source.dataset.source])
       }
       const box = board.getBoundingClientRect(), from = source.getBoundingClientRect()
       const x = from.right-box.left, y = from.top+from.height/2-box.top

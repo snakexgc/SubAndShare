@@ -386,6 +386,8 @@ dialog{border-radius:14px}dialog footer button{flex:1}
 .login{padding:32px 24px}.signin{padding:16px}.login h1{font-size:23px}
 }
 @media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+.user-pages:not(:empty){display:flex;align-items:center;justify-content:center;gap:12px;padding:14px 8px;border-top:1px solid var(--border)}
+.user-pages button{font-size:13px;padding-inline:12px}
 #users-table .account-link{margin-left:-5px;min-height:28px;gap:5px;font-size:12px;max-width:100%}
 #users-table .account-link span{overflow:hidden;text-overflow:ellipsis;max-width:170px}
 #users-table .account-link .glyph{width:15px;height:15px}

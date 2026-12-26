@@ -77,16 +77,39 @@ func (v *serverTraffic) summary(month string, rows []inbound.Summary) jsonObj {
 }
 
 func (s *server) pollServerTraffic(ctx context.Context, snapshot config) {
+	s.sampleTraffic(ctx, snapshot, nil)
+}
+
+// Verify each panel once per cycle. The two independent reads share that
+// identity check, but a failed client list must not discard an inbound sample.
+func (s *server) sampleTraffic(ctx context.Context, snapshot config, quotas map[string]*quotaPanel) {
 	if ctx.Err() != nil || len(snapshot.Machines) == 0 {
 		return
 	}
 	updates := make([]*serverTraffic, len(snapshot.Machines))
 	var wg sync.WaitGroup
+	slots := make(chan struct{}, 8)
 	for i, m := range snapshot.Machines {
+		if ctx.Err() != nil {
+			break
+		}
+		slots <- struct{}{}
 		wg.Go(func() {
+			defer func() { <-slots }()
 			sub, cancel := context.WithTimeout(ctx, 15*time.Second)
 			defer cancel()
 			p, err := s.verifiedPanel(sub, snapshot, m.ID)
+			if q := quotas[m.ID]; q != nil {
+				q.unavailable = err
+				if err == nil {
+					var clients sync.WaitGroup
+					clients.Go(func() {
+						// A nil list falls back to the individual endpoints.
+						q.views, _ = pollClientViews(sub, p)
+					})
+					defer clients.Wait()
+				}
+			}
 			if err != nil {
 				return
 			}

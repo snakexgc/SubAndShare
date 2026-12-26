@@ -124,6 +124,21 @@ func (s *server) user(ctx context.Context, c *config, action string, body []byte
 		if f.Input.Total < 0 || f.Input.ExpiryTime < 0 {
 			return nil, errors.New("流量和到期时间不能为负数")
 		}
+		// Display names never reach the panel. Do not publish a pending
+		// task (which temporarily revokes the feed) for a local edit.
+		if !creating && u.Desired == f.Input.userPolicy && u.ProfileID == f.ProfileID {
+			revoked := false
+			if u.Name != name {
+				before := len(c.Invites)
+				c.cancelBindingInvite(u.ID)
+				revoked = len(c.Invites) != before
+				c.Users[idx].Name = name
+				if err := s.save(*c); err != nil {
+					return nil, err
+				}
+			}
+			return jsonObj{"id": u.ID, "local": true, "name": name, "inviteRevoked": revoked}, nil
+		}
 		if !creating && f.Input.Enable {
 			usage, err := s.currentUsage(ctx, *c, u)
 			if err != nil {
@@ -137,9 +152,7 @@ func (s *server) user(ctx context.Context, c *config, action string, body []byte
 			}
 		}
 		if !creating {
-			if u.Name != name || u.Desired != f.Input.userPolicy || u.ProfileID != f.ProfileID {
-				c.cancelBindingInvite(u.ID)
-			}
+			c.cancelBindingInvite(u.ID)
 			u.Name, u.Desired, u.Pending = name, f.Input.userPolicy, "更新"
 		}
 		u.ProfileID = f.ProfileID
@@ -283,11 +296,27 @@ func (s *server) taskError(c *config, u *subscriber, err error) error {
 	return fmt.Errorf("%w%s任务。%w", errSaved, u.Pending, err)
 }
 
-func (s *server) putBinding(ctx context.Context, c *config, u *subscriber, key string, x subscription.Input) error {
+func (s *server) putBinding(ctx context.Context, c *config, u *subscriber, key string, x subscription.Input, progress *linkProgress, resumed bool) error {
 	b := u.Panels[key]
-	p, err := s.verifiedPanel(ctx, *c, b.MachineID)
+	p, err := progress.client(ctx, s, *c, b.MachineID)
 	if err != nil {
 		return err
+	}
+	if resumed {
+		// A checkpoint proves this entry was enabled once, but the panel
+		// might have changed during the interruption.
+		if progress.resumed == nil {
+			progress.resumed = make(map[string]*quotaPanel)
+		}
+		q := progress.resumed[b.MachineID]
+		if q == nil {
+			q = new(quotaPanel)
+			q.views, _ = pollClientViews(ctx, p)
+			progress.resumed[b.MachineID] = q
+		}
+		if v, ok := q.view(b); ok && v.Enable == x.Enable && v.Total == x.Total && v.ExpiryTime == x.ExpiryTime {
+			return nil
+		}
 	}
 	if b.NextRecord != nil {
 		if err = subscription.Rotate(ctx, p, b.Record, *b.NextRecord, b.NextUUID); err != nil {
@@ -304,7 +333,9 @@ func (s *server) putBinding(ctx context.Context, c *config, u *subscriber, key s
 	}
 	b.Creating = false
 	u.Panels[key] = b
-	return s.save(*c)
+	// applyLinks checkpoints successful ensures in bounded batches. The
+	// intended identity is already durable and safe to verify on replay.
+	return nil
 }
 
 func (s *server) retire(ctx context.Context, c *config, u *subscriber, key string, b panelBinding, deleting bool) error {
