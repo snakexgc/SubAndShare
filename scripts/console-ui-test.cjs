@@ -8,6 +8,8 @@ const {chromium} = require(process.env.PLAYWRIGHT_CORE || 'playwright-core')
 function mockConsole() {
   const make = (length, f) => Array.from({length}, (_,i) => f(i))
   const machines = make(2, i => ({id:'m'+i, name:'Server '+i, url:'https://server.invalid/', online:true}))
+  const runtime = Object.fromEntries(machines.map(m => [m.id,{version:'3.12.0',xrayVersion:'26.11.9',xray:'running'}]))
+  const runId = '1798345678901234567'
   const inbounds = make(8, i => ({
     machineId:machines[i%2].id, id:1+Math.floor(i/2), tag:'in-'+i, port:12000+i,
     protocol:'vless', network:'tcp', security:'reality', enable:true, vision:true
@@ -26,7 +28,7 @@ function mockConsole() {
   // Drive the polling intervals manually.
   const schedule = window.setTimeout
   window.setTimeout = (fn,delay,...args) => {
-    if (delay === 2000) { app.resetPoll = fn; return 0 }
+    if (delay === 2000) { app.poll2s = fn; return 0 }
     if (delay !== 5000) return schedule(fn,delay,...args)
     app.poll = fn
     return 0
@@ -46,9 +48,37 @@ function mockConsole() {
         const metadata = {profiles:[summary], invites:[], syncPending:pending, linksPending:pending}
         if (local) return reply({...metadata, detailsOnly:true, catalogVersion:'changed',
           users:users.map(({id,name,account}) => ({id,name,account}))})
-        return reply({...metadata, catalogVersion:'original', users, machines, inbounds})
+        return reply({...metadata, catalogVersion:'original', users, machines:machines.map(m => ({...m,...runtime[m.id]})), inbounds})
       }
       case 'publicURL': return reply(true)
+      case 'machineVersions': {
+        const m = runtime[req.id]
+        return reply(req.component === 'panel'
+          ? {...m,panel:{channel:'stable',currentVersion:m.version,latestVersion:'v3.12.1',updateAvailable:m.version==='3.12.0'}}
+          : {...m,xrayVersions:['v26.12.1','v26.11.9','v26.10.29']})
+      }
+      case 'machineVersionApply':
+        app.upgrade = req
+        app.updating = req.component === 'panel'
+        return reply({accepted:true,runId:app.updating ? runId : undefined})
+      case 'machineVersionStatus': {
+        const m = runtime[req.id]
+        if (app.versionChecks?.length) {
+          const next = app.versionChecks.shift()
+          return next ? reply({...m,...next}) : reply({error:'面板通信失败'},400)
+        }
+        if (app.upgrade.component === 'panel') {
+          if (req.runId !== runId) throw new Error('wrong panel update ID')
+          if (app.updating) {
+            app.updating = false
+            return reply({...m,updateState:'pending'})
+          }
+          m.version = '3.12.1'
+          return reply({...m,updateState:'success'})
+        }
+        m.xrayVersion = '26.10.29'
+        return reply(m)
+      }
       case 'machineResetPreview': return reply({name:'Server 0',version:'r1',inbounds:4,
         sources:0,outbounds:0,routes:0,balancers:0,links:4,profiles:1,users:121})
       case 'machineReset':
@@ -147,20 +177,70 @@ async function exercise(page) {
   }
 
   await click('a[href="#servers"]')
+  const versions = component => click(`[data-action=machineVersions][data-component=${component}]`)
+  const pollVersion = async () => {
+    await page.waitForFunction(() => !!mock.poll2s)
+    await page.evaluate(() => {const poll = mock.poll2s; mock.poll2s = null; return poll()})
+  }
+  for (const component of ['panel','xray']) {
+    const panel = component === 'panel'
+    await versions(component)
+    if (!panel) {
+      assert.equal(await page.locator('[name=target][value="v26.11.9"]').isDisabled(),true)
+      await click('[name=target][value="v26.10.29"]')
+      await page.evaluate(() => {mock.versionChecks = [{xrayVersion:'26.10.29',xray:'stop'}]})
+    }
+    await submit()
+    assert.deepEqual(await calls(),['machineVersions'])
+    await submit()
+    await pollVersion()
+    assert.deepEqual(await page.evaluate(() => mock.upgrade),panel
+      ? {id:'m0',component,current:'3.12.0',target:'v3.12.1',channel:'stable'}
+      : {id:'m0',component,current:'26.11.9',target:'v26.10.29'})
+    assert.equal(await page.locator('dialog').isVisible(),true)
+    assert.deepEqual(await calls(),['machineVersionApply','machineVersionStatus'])
+    await pollVersion()
+    await page.locator('dialog').waitFor({state:'hidden'})
+    assert.deepEqual(await calls(),['machineVersionStatus'])
+    assert.ok((await page.locator('#fleet tbody tr').first().textContent()).includes(panel ? '3.12.1' : '26.10.29'))
+  }
+  await versions('panel')
+  assert.equal(await page.locator('dialog [type=submit]').isDisabled(),true)
+  await click('dialog [data-action=dismiss]')
+  await versions('xray')
+  await click('[name=target][value="v26.12.1"]')
+  await submit()
+  await click('dialog [data-action=dismiss]')
+  assert.deepEqual(await calls(),['machineVersions','machineVersions'])
+
+  // A temporary outage during restart must never trigger a second write.
+  await page.evaluate(() => {mock.versionChecks = [null,{updateState:'failed',exitCode:9}]})
+  await click('[data-component=panel][data-id=m1]')
+  await submit()
+  await submit()
+  await pollVersion()
+  await pollVersion()
+  assert.match(await page.locator('dialog .dialog-error').innerText(),/退出码 9/)
+  assert.equal(await page.locator('dialog [type=submit]').isVisible(),false)
+  await click('dialog [data-reload]')
+  await page.locator('dialog [type=submit]:enabled').waitFor()
+  await click('dialog [data-action=dismiss]')
+  assert.deepEqual(await calls(),['machineVersions','machineVersionApply','machineVersionStatus','machineVersionStatus','machineVersions'])
+
   await click('[data-action=machineReset]')
   await page.locator('[name=confirmName]').fill('Server 0')
   await submit()
   await page.waitForFunction(() => !!mock.finishReset)
   assert.deepEqual(await calls(),['machineResetPreview','machineReset'])
   await page.evaluate(async () => {
-    await mock.resetPoll()
+    await mock.poll2s()
     mock.reset = {phase:'清理入站',completed:3,total:4}
-    await mock.resetPoll()
+    await mock.poll2s()
   })
   assert.equal(await page.locator('.reset-heading [role=status]').textContent(),'清理入站 · 3 / 4')
   await page.evaluate(() => mock.finishReset(true))
   await page.waitForFunction(() => mock.calls.includes('state'))
-  await page.evaluate(() => mock.resetPoll())
+  await page.evaluate(() => mock.poll2s())
   assert.deepEqual(await calls(),['syncStatus:local','syncStatus:local','state'])
 
   await page.evaluate(() => {mock.finishReset = null})
@@ -170,7 +250,7 @@ async function exercise(page) {
   await page.waitForFunction(() => !!mock.finishReset)
   await page.evaluate(() => mock.finishReset(false))
   await page.locator('.dialog-error').waitFor()
-  await page.evaluate(() => mock.resetPoll())
+  await page.evaluate(() => mock.poll2s())
   assert.match(await page.locator('.reset-heading [role=status]').textContent(),/重新读取预览/)
   assert.equal(await page.locator('dialog [type=submit]').isDisabled(),true)
   assert.deepEqual(await calls(),['machineResetPreview','machineReset'])

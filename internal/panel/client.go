@@ -150,10 +150,15 @@ func (c *Client) getCSRF(ctx context.Context, s *session) error {
 
 func (c *Client) send(ctx context.Context, s *session, method, path string, body, out any) error {
 	timeout := 15 * time.Second
-	if strings.HasPrefix(path, "/panel/api/xray/") && method == http.MethodPost {
-		// Subscription downloads, probe batches and applying a template
-		// can take longer than a regular settings query.
-		timeout = 45 * time.Second
+	if method == http.MethodPost {
+		switch {
+		case strings.HasPrefix(path, "/panel/api/server/installXray/"):
+			// 3x-ui downloads and verifies the binary before it replies.
+			timeout = 100 * time.Second
+		case path == "/panel/api/server/updatePanel", strings.HasPrefix(path, "/panel/api/xray/"):
+			// Starting the updater and applying templates can involve downloads.
+			timeout = 45 * time.Second
+		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -231,6 +236,16 @@ func panelError(path, msg string) error {
 	}
 	msg = strings.ToLower(strings.TrimSpace(msg))
 	switch {
+	case path == "/panel/api/server/getPanelUpdateInfo", path == "/panel/api/server/getXrayVersion":
+		return errors.New("面板未能获取版本信息，请检查其 GitHub 连接和 3x-ui 日志")
+	case path == "/panel/api/server/updatePanel" && strings.Contains(msg, "already in progress"):
+		return errors.New("面板升级正在进行中，请稍后核对版本")
+	case path == "/panel/api/server/updatePanel" && (strings.Contains(msg, "only on linux") || strings.Contains(msg, "bash is required")):
+		return errors.New("面板在线升级需要支持 Bash 的 Linux 安装环境")
+	case strings.HasPrefix(path, "/panel/api/server/installXray/") && strings.Contains(msg, "failed the config check"):
+		return errors.New("目标 Xray-core 版本未通过当前配置检查，面板已取消安装")
+	case strings.HasPrefix(path, "/panel/api/server/installXray/") && strings.Contains(msg, "restart failed"):
+		return errors.New("Xray-core 已安装，但重启失败，请检查 3x-ui 日志")
 	case msg == "record not found", strings.HasSuffix(msg, "(record not found)"),
 		strings.HasSuffix(msg, ": record not found"), strings.HasSuffix(msg, "：record not found"):
 		return ErrNotFound

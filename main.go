@@ -123,7 +123,8 @@ func (s *server) api(w http.ResponseWriter, r *http.Request) {
 	readOnly := false
 	switch action {
 	case "outboundList", "outboundGet", "outboundExport", "outboundTest", "outboundSourceList", "outboundSourcePreview",
-		"state", "linksGet", "syncStatus", "inboundRotateCheck", "inboundGet", "inboundAdvanced", "machineTest", "machineResetPreview":
+		"state", "linksGet", "syncStatus", "inboundRotateCheck", "inboundGet", "inboundAdvanced", "machineTest", "machineResetPreview",
+		"machineVersions", "machineVersionStatus":
 		readOnly = true
 	default:
 		s.write.Lock()

@@ -1,4 +1,5 @@
 import {api,state,hasGrant,esc,icon,size,modal,confirmAction,on,refresh} from './ui.js'
+import {versionControls} from './machine-versions.js'
 
 const machine=id=>state.machines.find(m=>m.id===id)
 const host=m=>new URL(m.url).host
@@ -26,7 +27,7 @@ function serverRow(m){
  ${[m.error,m.inboundError,m.clientError].filter(Boolean).map(s=>`<div class="hint warning">${esc(s)}</div>`).join('')}</td>
  <td>${m.inboundError?'<span class="warning">读取失败</span>':m.localCount==null?'—':countLink(m,'viewIB','查看入站',m.localCount)}</td>
  <td>${countLink(m,'viewUsers','查看授权用户',users)}</td>
- <td class="mono">${esc(m.version||'—')}</td>
+ <td class="server-versions">${versionControls(m)}</td>
  <td class="server-traffic">${monthTraffic(m.monthTraffic)}</td>
  <td><div class="actions server-actions">
  ${action('quickIB','plus','创建入站',true)}
@@ -57,7 +58,7 @@ export function renderMachines(){
  <section class="card" id="fleet">
  <div class="toolbar"><h2>服务器列表</h2><div class="search">${icon('search')}<input type="search" aria-label="搜索服务器" placeholder="搜索名称、地址"></div>
  <select aria-label="按连接状态筛选"><option value="">全部状态</option><option value="online">在线</option><option value="offline">离线</option></select></div>
- <div class="table-wrap"><table><thead><tr><th>服务器</th><th>连接状态</th><th>本地入站</th><th>授权用户</th><th>面板版本</th><th>本月流量</th><th>操作</th></tr></thead>
+ <div class="table-wrap"><table><thead><tr><th>服务器</th><th>连接状态</th><th>本地入站</th><th>授权用户</th><th>版本管理</th><th>本月流量</th><th>操作</th></tr></thead>
  <tbody>${state.machines.map(serverRow).join('')}</tbody></table></div>
  </section>
  <p class="hint">本月流量从当月首次采样起，按每台服务器本地入站的上传和下载量累计。每月按 SubAndShare 所在时区归零。</p>`

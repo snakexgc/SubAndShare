@@ -160,18 +160,24 @@ type localInbound struct {
 }
 
 func (s *server) verifiedPanel(ctx context.Context, c config, id string) (*panel.Client, error) {
+	p, _, err := s.panelStatus(ctx, c, id)
+	return p, err
+}
+
+func (s *server) panelStatus(ctx context.Context, c config, id string) (*panel.Client, status, error) {
 	m, ok := c.machine(id)
 	if id == "" || !ok {
-		return nil, errors.New("服务器不存在，请刷新")
+		return nil, status{}, errors.New("服务器不存在，请刷新")
 	}
 	p, err := s.client(m)
 	if err != nil {
-		return nil, err
+		return nil, status{}, err
 	}
-	if _, err = check(ctx, p, m); err != nil {
-		return nil, err
+	st, err := check(ctx, p, m)
+	if err != nil {
+		return nil, status{}, err
 	}
-	return p, nil
+	return p, st, nil
 }
 
 func (s *server) removeMachine(c *config, id string) error {
@@ -238,7 +244,7 @@ func (s *server) state(ctx context.Context, c config) jsonObj {
 				return
 			}
 			row["latency"] = time.Since(start).Milliseconds()
-			row["version"], row["xray"], row["online"] = st.Version, st.Xray.State, true
+			row["version"], row["xrayVersion"], row["xray"], row["online"] = st.Version, st.Xray.Version, st.Xray.State, true
 			// After GUID validation, neither read depends on the other.
 			// Only this goroutine writes the display row.
 			var reads sync.WaitGroup
@@ -360,6 +366,8 @@ func (s *server) manage(ctx context.Context, c *config, action string, b []byte)
 		return s.state(ctx, *c), nil
 	}
 	switch action {
+	case "machineVersions", "machineVersionApply", "machineVersionStatus":
+		return s.manageMachineVersions(ctx, *c, action, b)
 	case "machineResetPreview", "machineReset":
 		return s.manageMachineReset(ctx, c, action, b)
 	case "syncStatus":

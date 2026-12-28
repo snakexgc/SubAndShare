@@ -95,6 +95,29 @@ td .muted{font-size:12px;margin-top:3px}
 td .hint{white-space:normal;max-width:160px}
 button.server-count{min-width:44px;justify-content:flex-start;margin-left:-5px;gap:4px}
 .server-count .glyph{width:14px;height:14px}
+.server-versions>div{display:grid;gap:2px;width:max-content;margin-left:-5px}
+.server-versions button .mono{max-width:130px}
+.server-versions button.link{display:grid;grid-template-columns:32px 1fr auto;text-align:left;gap:5px;font-size:12px}
+.server-versions button span:first-child{color:var(--muted)}
+.server-versions button:disabled{color:var(--muted)}
+.server-versions .glyph{width:14px;height:14px}
+.version-host,.version-line,.version-change{display:flex;align-items:center;justify-content:space-between;gap:10px;overflow-wrap:anywhere}
+.version-host{padding-bottom:16px}
+.version-host button{flex:none}
+.version-line{padding:12px 0;border-top:1px solid var(--border)}
+.version-line .mono,.version-change .mono{font-size:14px}
+.version-form [role=status]:not(:empty){margin-top:12px}
+.version-form .notice{margin-bottom:0}
+.version-change{justify-content:center;padding:16px;background:var(--light);border-radius:10px;color:var(--accent)}
+.version-list{min-width:0;padding:0;border:0;margin:6px 0 0}
+.version-list legend{padding:0;margin-bottom:8px;font-size:13px;font-weight:550}
+.version-list>div{max-height:36dvh;overflow:auto;border:1px solid var(--border);border-radius:10px}
+.version-list label,.version-list p{padding:10px 12px;display:flex;gap:10px;align-items:center;min-height:44px;cursor:pointer}
+.version-list label+label{border-top:1px solid var(--border)}
+.version-list label:has(:disabled){color:var(--muted);cursor:default;background:var(--bg)}
+.version-list label:has(:enabled):hover,.version-list label:has(:checked:enabled){background:var(--light);color:var(--accent)}
+.version-list .tag{margin-left:auto}
+.version-list input[type=radio]{min-height:0;width:16px;height:16px;margin:0;padding:0;accent-color:var(--accent);cursor:inherit}
 .server-traffic{font-variant-numeric:tabular-nums}
 .server-traffic .muted{display:flex;flex-wrap:wrap;gap:0 12px}
 .server-traffic .muted span{white-space:nowrap}
@@ -277,6 +300,11 @@ details[open]>summary{margin-bottom:6px}
 #fleet .ms{display:block;margin-left:0}
 #fleet .server-actions>.icon{width:32px}
 }
+@media(min-width:701px) and (max-width:810px),(min-width:901px) and (max-width:1060px){
+#fleet :is(td,th):not(:first-child,:last-child){padding-inline:4px}
+.server-versions button.link{grid-template-columns:1fr auto;gap:2px 4px;line-height:1.3;padding-block:3px}
+.server-versions button .mono{grid-area:2/1/3/-1}
+}
 @media(max-width:1150px){
 .layout{grid-template-columns:184px minmax(0,1fr)}aside{padding:0 9px}aside .brand{font-size:17px;gap:6px}
 .metric{min-width:75px}
@@ -343,10 +371,13 @@ nav{justify-content:space-between;gap:2px;padding-bottom:10px}nav a{padding:0 8p
 #fleet td:nth-child(2),#users-table td:nth-child(2),#ib-browser td:nth-child(6){grid-area:1/5/2/-1;text-align:right}
 .table-wrap td::before{display:block;color:var(--muted);font:400 12px/1.5 "Segoe UI","Microsoft YaHei UI",system-ui,sans-serif;margin-bottom:3px}
 #ib-browser td:nth-child(2){grid-column:span 3}
-#fleet td:is(:nth-child(3),:nth-child(4),:nth-child(5)),#ib-browser td:nth-child(3){grid-column:span 2}
+#fleet td:is(:nth-child(3),:nth-child(4)){grid-column:span 3}
+#ib-browser td:nth-child(3){grid-column:span 2}
 #fleet td:nth-child(3)::before{content:"本地入站"}
 #fleet td:nth-child(4)::before{content:"授权用户"}
-#fleet td:nth-child(5)::before{content:"面板版本"}
+#fleet .server-versions{grid-column:1/-1}
+.server-versions>div{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;width:100%;margin:0}
+.server-versions button.link{background:var(--bg);grid-template-columns:auto minmax(0,1fr) auto;text-align:center;padding:0 8px;white-space:normal}
 #fleet .server-traffic{grid-column:1/-1}
 #fleet .server-traffic::before{display:inline;margin-right:10px;content:"本月流量"}
 #fleet .server-traffic strong{display:inline}
