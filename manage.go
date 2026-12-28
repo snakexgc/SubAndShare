@@ -368,6 +368,8 @@ func (s *server) manage(ctx context.Context, c *config, action string, b []byte)
 	switch action {
 	case "machineVersions", "machineVersionApply", "machineVersionStatus":
 		return s.manageMachineVersions(ctx, *c, action, b)
+	case "machineVersionBatchApply":
+		return s.applyMachineVersionBatch(ctx, *c, b)
 	case "machineResetPreview", "machineReset":
 		return s.manageMachineReset(ctx, c, action, b)
 	case "syncStatus":

@@ -1,8 +1,22 @@
 import {api,state,esc,icon,modal,on,toast,keepSnapshot} from './ui.js'
 
-const version=v=>!v||v==='Unknown'?'未知':/^\d/.test(v)?'v'+v:v
-const same=(a,b)=>version(a)===version(b)
+export const version=v=>!v||v==='Unknown'?'未知':/^\d/.test(v)?'v'+v:v
+export const same=(a,b)=>version(a)===version(b)
 const coreState=state=>({running:'运行中',stop:'已停止',error:'运行异常'})[state]||'状态未知'
+export const versionWarning=panel=>panel?'升级会重启面板，可能同时替换 Xray-core。请先备份面板数据。Docker 部署请通过更新镜像升级。':'切换会重启 Xray-core，现有连接将中断。请确认所选版本支持当前配置。'
+
+export function versionConfirmed(request,result){
+ return request.component==='panel'
+  ? result.updateState==='success' && same(result.version,request.target)
+  : result.xray==='running' && same(result.xrayVersion,request.target)
+}
+
+export function reflectVersions(m,cell,result){
+ const {version,xrayVersion,xray}=result
+ if(m.version===version && m.xrayVersion===xrayVersion && m.xray===xray)return
+ Object.assign(m,{version,xrayVersion,xray})
+ if(cell)cell.innerHTML=versionControls(m)
+}
 
 export function versionControls(m){
  const button=(key,label,title,value,glyph)=>`<button class="link" data-action="machineVersions" data-id="${esc(m.id)}" data-component="${key}"
@@ -53,7 +67,7 @@ on('machineVersions',button=>{
     const target=panel?data.panel.latestVersion:form.elements.target.value
     request={id,component,current:data[field],target,channel:data.panel?.channel}
     options.innerHTML=`<div class="version-change"><span class="mono">${esc(version(request.current))}</span>${icon('arrow')}<strong class="mono">${esc(version(target))}</strong></div>
-     <p class="notice warn">${panel?'升级会重启面板，可能同时替换 Xray-core。请先备份面板数据。Docker 部署请通过更新镜像升级。':'切换会重启 Xray-core，现有连接将中断。请确认所选版本支持当前配置。'}</p>`
+     <p class="notice warn">${versionWarning(panel)}</p>`
     status.textContent=panel?`将按${request.channel==='dev'?'开发':'稳定'}通道升级这台服务器。`:'仅切换这台服务器的内核版本。'
     reload.textContent='返回选择'
     go.dataset.next=panel?'确认升级':'确认切换'
@@ -79,12 +93,6 @@ on('machineVersions',button=>{
  const options=form.querySelector('[data-options]'), reload=form.querySelector('[data-reload]')
  const status=form.querySelector('[role=status]'), error=form.querySelector('.dialog-error')
  const active=()=>dialog.open && form.isConnected && cell.isConnected && state.machines.includes(m)
- function reflectVersions(result){
-  const {version,xrayVersion,xray}=result
-  if(m.version===version && m.xrayVersion===xrayVersion && m.xray===xray)return
-  Object.assign(m,{version,xrayVersion,xray})
-  cell.innerHTML=versionControls(m)
- }
  function showError(message){
   data=request=null
   go.hidden=true
@@ -130,7 +138,7 @@ on('machineVersions',button=>{
   try{
    data=await api('machineVersions',{id,component})
    if(active()){
-    reflectVersions(data)
+    reflectVersions(m,cell,data)
     choose()
    }
   }catch(err){
@@ -155,14 +163,14 @@ on('machineVersions',button=>{
    catch(err){status.textContent=err.message+' 正在重新检查…'}
    if(!active())return
    if(result){
-    reflectVersions(result)
+    reflectVersions(m,cell,result)
     status.textContent=waiting
    }
    if(result?.updateState==='failed'){
     showError(`面板升级失败（退出码 ${result.exitCode}），请查看 3x-ui 日志。`)
     return
    }
-   if(result && same(result[field],request.target) && (panel?result.updateState==='success':result.xray==='running')){
+   if(result && versionConfirmed(request,result)){
     dialog.close()
     cell.querySelector(`[data-component="${component}"]`).focus({preventScroll:true})
     toast(`${m.name} · ${panel?'3x-ui 已升级':'Xray-core 已切换'}至 ${version(request.target)}`)

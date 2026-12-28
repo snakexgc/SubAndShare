@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestMachineVersionAccess(t *testing.T) {
@@ -30,6 +31,168 @@ func TestMachineVersionAccess(t *testing.T) {
 		if !strings.Contains(rec.Body.String(), "GUID") {
 			t.Fatalf("%s skipped panel identity verification: %s", action, rec.Body)
 		}
+	}
+	req := jsonObj{"component": "xray", "items": []jsonObj{{"id": m, "current": "26.11.9", "target": "v26.12.1"}}}
+	checkAPI(t, f.handler, nil, "machineVersionBatchApply", req, 401)
+	checkAPI(t, f.handler, user, "machineVersionBatchApply", req, 401)
+	rec := checkAPI(t, f.handler, f.manager, "machineVersionBatchApply", req, 200)
+	if !strings.Contains(rec.Body.String(), "GUID") || !strings.Contains(rec.Body.String(), `"accepted":false`) {
+		t.Fatal("batch skipped panel identity verification")
+	}
+}
+
+func TestMachineVersionBatch(t *testing.T) {
+	const action = "machineVersionBatchApply"
+	const firstRun, secondRun = "1735689600123456788", "1735689600123456789"
+	mock := previewPanels()
+	var calls, installs, upgrades atomic.Int32
+	barrier := make(chan struct{})
+	s, _, ids := setupPanels(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host, path, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/panel/api/server/")
+		reply := func(obj any) { respond(w, 200, jsonObj{"success": true, "obj": obj}) }
+		if path == "" || path == "status" {
+			mock.ServeHTTP(w, r)
+			return
+		}
+		calls.Add(1)
+		switch r.Method + " " + path {
+		case "GET getPanelUpdateInfo":
+			channel, latest := "stable", "v3.12.1"
+			if host == "b" {
+				channel, latest = "dev", "dev+1234abcd"
+			}
+			reply(jsonObj{"currentVersion": "3.12.0", "channel": channel, "latestVersion": latest, "updateAvailable": true})
+		case "POST updatePanel":
+			upgrades.Add(1)
+			if r.PostFormValue("dev") != strconv.FormatBool(host == "b") {
+				t.Error("wrong per-panel channel")
+			}
+			reply(jsonObj{"runId": map[string]string{"a": firstRun, "b": secondRun}[host]})
+		case "GET getXrayVersion":
+			reply([]string{map[string]string{"a": "v26.12.1", "b": "26.12.1", "c": "v26.11.9"}[host]})
+		case "POST installXray/26.12.1", "POST installXray/v26.12.1":
+			if host == "c" || (host == "a") != strings.Contains(path, "/v") {
+				t.Errorf("incorrect installation tag for %s: %s", host, path)
+			}
+			if installs.Add(1) == 2 {
+				close(barrier)
+			}
+			select {
+			case <-barrier:
+			case <-time.After(3 * time.Second):
+				t.Error("independent installations did not overlap")
+			}
+			if host == "b" {
+				respond(w, 200, jsonObj{"success": false, "msg": "failed the config check: private-config"})
+				return
+			}
+			reply(nil)
+		default:
+			t.Errorf("unexpected panel request: %s %s", r.Method, path)
+			w.WriteHeader(404)
+		}
+	}))
+	h := s.handler()
+	admin := adminCookie(t, h, "setup", testAdminPassword)
+	xray := func(id, target string) jsonObj {
+		return jsonObj{"id": id, "current": "26.11.9", "target": target}
+	}
+	a, b, c := xray(ids[0], "26.12.1"), xray(ids[1], "v26.12.1"), xray(ids[2], "v26.12.1")
+	// A malformed later item must prevent any write to earlier valid hosts.
+	for _, items := range [][]jsonObj{
+		{}, {a, a}, {a, nil}, {a, xray("", "v26.12.1")}, {a, {"id": ids[1], "target": "v26.12.1"}},
+		{a, xray(ids[1], "v26.12.2")}, {a, xray(ids[1], "v26.12.1?bad")},
+		{a, b, c, xray("d", "26.12.1"), xray("e", "26.12.1")},
+	} {
+		checkAPI(t, h, admin, action, jsonObj{"component": "xray", "items": items}, 400)
+	}
+	for _, component := range []string{"panel", "invalid"} {
+		checkAPI(t, h, admin, action, jsonObj{"component": component, "items": []jsonObj{a}}, 400)
+	}
+	if calls.Load() != 0 {
+		t.Fatal("malformed batch reached version API")
+	}
+	apply := func(component string, items ...jsonObj) []jsonObj {
+		t.Helper()
+		rec := checkAPI(t, h, admin, action, jsonObj{"component": component, "items": items}, 200)
+		var result struct{ Items []jsonObj }
+		if json.Unmarshal(rec.Body.Bytes(), &result) != nil || len(result.Items) != len(items) || strings.Contains(rec.Body.String(), "private-config") {
+			t.Fatal("invalid batch response or unsanitized remote error")
+		}
+		for i, item := range result.Items {
+			if item["id"] != items[i]["id"] || item["accepted"] != (item["error"] == nil) || item["unconfirmed"] != nil {
+				t.Fatal("missing or misordered per-server outcome", item)
+			}
+		}
+		return result.Items
+	}
+	core := apply("xray", b, c, a, xray("removed", "26.12.1"))
+	if installs.Load() != 2 || core[0]["accepted"] != false || core[1]["accepted"] != false ||
+		core[2]["accepted"] != true || core[3]["accepted"] != false {
+		t.Fatal("failed, unavailable or removed servers affected another install", core)
+	}
+	panels := apply("panel",
+		jsonObj{"id": ids[1], "current": "v3.12.0", "channel": "dev", "target": "dev+1234abcd"},
+		jsonObj{"id": ids[2], "current": "v3.12.0", "channel": "stable", "target": "v3.12.2"},
+		jsonObj{"id": ids[0], "current": "v3.12.0", "channel": "stable", "target": "v3.12.1"})
+	if upgrades.Load() != 2 || panels[0]["runId"] != secondRun || panels[1]["accepted"] != false || panels[2]["runId"] != firstRun {
+		t.Fatal("wrong run IDs or ignored stale panel version", panels)
+	}
+}
+
+func TestMachineVersionBatchUnconfirmed(t *testing.T) {
+	mock := previewPanels()
+	var writes atomic.Int32
+	s, _, ids := setupPanels(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/getPanelUpdateInfo"):
+			respond(w, 200, jsonObj{"success": true, "obj": jsonObj{
+				"channel": "stable", "currentVersion": "3.12.0", "latestVersion": "v3.13.0", "updateAvailable": true,
+			}})
+		case strings.HasSuffix(r.URL.Path, "/getXrayVersion"):
+			respond(w, 200, jsonObj{"success": true, "obj": []string{"v26.12.22"}})
+		case r.Method == "POST":
+			writes.Add(1)
+			switch r.URL.Path {
+			case "/a/panel/api/server/updatePanel":
+				respond(w, 200, jsonObj{"success": true, "obj": jsonObj{"runId": ""}})
+			case "/a/panel/api/server/installXray/v26.12.22":
+				panic(http.ErrAbortHandler) // response lost after dispatch
+			case "/b/panel/api/server/updatePanel":
+				http.Error(w, "private-config", 502)
+			case "/b/panel/api/server/installXray/v26.12.22":
+				respond(w, 200, jsonObj{"unexpected": "private-config"})
+			default:
+				w.WriteHeader(403)
+			}
+		default:
+			mock.ServeHTTP(w, r)
+		}
+	}))
+	h := s.handler()
+	admin := adminCookie(t, h, "setup", testAdminPassword)
+	for _, component := range []string{"panel", "xray"} {
+		var items []jsonObj
+		for _, id := range ids {
+			item := jsonObj{"id": id, "current": "26.11.9", "target": "v26.12.22"}
+			if component == "panel" {
+				item["current"], item["target"], item["channel"] = "v3.12.0", "v3.13.0", "stable"
+			}
+			items = append(items, item)
+		}
+		rec := checkAPI(t, h, admin, "machineVersionBatchApply", jsonObj{"component": component, "items": items}, 200)
+		var result struct{ Items []jsonObj }
+		if json.Unmarshal(rec.Body.Bytes(), &result) != nil || len(result.Items) != 3 || strings.Contains(rec.Body.String(), "private-config") {
+			t.Fatal("invalid or unsanitized failure response")
+		}
+		for i, item := range result.Items {
+			if item["accepted"] != false || item["error"] == nil || (item["unconfirmed"] == true) != (i < 2) {
+				t.Errorf("wrong %s outcome for host %d: %v", component, i, item)
+			}
+		}
+	}
+	if writes.Load() != 6 {
+		t.Fatal("unexpected write retries")
 	}
 }
 

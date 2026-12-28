@@ -1,7 +1,9 @@
 import {api,state,hasGrant,esc,icon,size,modal,confirmAction,on,refresh} from './ui.js'
 import {versionControls} from './machine-versions.js'
+import {openBatchVersions} from './batch-versions.js'
 
 const machine=id=>state.machines.find(m=>m.id===id)
+const selected=new Set()
 const host=m=>new URL(m.url).host
 const readResult=m=>m.inboundError?'入站读取失败 · '+m.inboundError:
  m.localCount===0?'暂无本地入站':`已读取 ${m.localCount} 个本地入站`
@@ -21,13 +23,15 @@ function serverRow(m){
  const users=state.users.filter(u=>hasGrant(u,m.id)).length
  const action=(key,svg,label,text=false)=>`<button data-action="${key}" data-id="${esc(m.id)}" aria-label="${label} · ${esc(m.name)}" class="${text?'link':'icon'}" title="${label}">${icon(svg)}${text?label:''}</button>`
  return `<tr>
- <td><div class="identity"><span class="tile">${icon('server')}</span>
- <div><strong>${esc(m.name)}</strong><div class="mono muted">${esc(host(m))}</div></div></div></td>
+ <td><div class="identity">
+ <input type="checkbox" data-machine-select value="${esc(m.id)}" id="select-${esc(m.id)}" aria-label="选择服务器 · ${esc(m.name)}"
+  ${selected.has(m.id)?'checked':''} ${m.online?'':'disabled title="服务器离线"'}>
+ <div><label for="select-${esc(m.id)}"><strong>${esc(m.name)}</strong></label><div class="mono muted">${esc(host(m))}</div></div></div></td>
  <td>${m.online?`<span class="health"><i></i>在线</span><span class="muted ms">${m.latency} ms</span>`:`<span class="health off"><i></i>离线</span>`}
  ${[m.error,m.inboundError,m.clientError].filter(Boolean).map(s=>`<div class="hint warning">${esc(s)}</div>`).join('')}</td>
  <td>${m.inboundError?'<span class="warning">读取失败</span>':m.localCount==null?'—':countLink(m,'viewIB','查看入站',m.localCount)}</td>
  <td>${countLink(m,'viewUsers','查看授权用户',users)}</td>
- <td class="server-versions">${versionControls(m)}</td>
+ <td class="server-versions" data-versions-for="${esc(m.id)}">${versionControls(m)}</td>
  <td class="server-traffic">${monthTraffic(m.monthTraffic)}</td>
  <td><div class="actions server-actions">
  ${action('quickIB','plus','创建入站',true)}
@@ -41,6 +45,7 @@ function serverRow(m){
 }
 
 export function renderMachines(){
+ selected.clear()
  const total=state.machines.length
  if(!total)return `<section class="card empty first">
  <div class="starter"><span>${icon('server')}</span><i></i><span>${icon('inbound')}</span><i></i><span>${icon('user')}</span></div>
@@ -57,20 +62,71 @@ export function renderMachines(){
  </section>
  <section class="card" id="fleet">
  <div class="toolbar"><h2>服务器列表</h2><div class="search">${icon('search')}<input type="search" aria-label="搜索服务器" placeholder="搜索名称、地址"></div>
- <select aria-label="按连接状态筛选"><option value="">全部状态</option><option value="online">在线</option><option value="offline">离线</option></select></div>
+ <select aria-label="按连接状态筛选"><option value="">全部状态</option><option value="online">在线</option><option value="offline">离线</option></select>
+ <div class="fleet-batch">
+  <label><input type="checkbox" data-select-all ${online?'':'disabled'} aria-label="全选筛选结果中的在线服务器">全选在线</label>
+  <span class="muted" data-selected-count role="status">已选 0 台</span>
+  <button class="link" data-clear-selection hidden>清空</button>
+  <div class="actions">
+   <button data-action="batchVersions" data-component="panel" disabled>${icon('up')}批量升级面板</button>
+   <button data-action="batchVersions" data-component="xray" disabled>${icon('refresh')}批量切换 Xray</button>
+  </div>
+ </div></div>
  <div class="table-wrap"><table><thead><tr><th>服务器</th><th>连接状态</th><th>本地入站</th><th>授权用户</th><th>版本管理</th><th>本月流量</th><th>操作</th></tr></thead>
  <tbody>${state.machines.map(serverRow).join('')}</tbody></table></div>
  </section>
  <p class="hint">本月流量从当月首次采样起，按每台服务器本地入站的上传和下载量累计。每月按 SubAndShare 所在时区归零。</p>`
 }
 
+function updateSelection(box){
+ const all=box.querySelector('[data-select-all]')
+ const visible=box.querySelectorAll('[data-machine-select]:enabled').length
+ const checked=box.querySelectorAll('[data-machine-select]:checked').length
+ const hidden=selected.size-checked
+ all.disabled=!visible
+ all.checked=visible>0 && checked===visible
+ all.indeterminate=checked>0 && checked<visible
+ box.querySelector('[data-selected-count]').textContent=`已选 ${selected.size} 台`+(hidden?`（含隐藏的 ${hidden} 台）`:'')
+ box.querySelector('[data-clear-selection]').hidden=!selected.size
+ for(const b of box.querySelectorAll('[data-action=batchVersions]'))b.disabled=!selected.size
+}
+
+function selectVisible(box,checked){
+ for(const field of box.querySelectorAll('[data-machine-select]:enabled')){
+  field.checked=checked
+  if(checked)selected.add(field.value)
+  else selected.delete(field.value)
+ }
+ updateSelection(box)
+}
+
+document.addEventListener('click',e=>{
+ const clear=e.target.closest('#fleet [data-clear-selection]')
+ if(!clear)return
+ selected.clear()
+ selectVisible(clear.closest('#fleet'),false)
+})
+
 document.addEventListener('input',e=>{
  const box=e.target.closest('#fleet')
  if(!box)return
- const q=box.querySelector('input').value.trim().toLowerCase()
+ const field=e.target
+ if(field.matches('[data-select-all]'))return selectVisible(box,field.checked)
+ if(field.matches('[data-machine-select]')){
+  if(field.checked)selected.add(field.value)
+  else selected.delete(field.value)
+  return updateSelection(box)
+ }
+ const q=box.querySelector('input[type=search]').value.trim().toLowerCase()
  const status=box.querySelector('select').value
  const rows=state.machines.filter(m=>(!status||m.online===(status==='online'))&&[m.name,host(m)].some(s=>s.toLowerCase().includes(q)))
  box.querySelector('tbody').innerHTML=rows.map(serverRow).join('')||'<tr><td colspan="7" class="empty">没有匹配的服务器</td></tr>'
+ updateSelection(box)
+})
+
+on('batchVersions',button=>{
+ const machines=state.machines.filter(m=>m.online && selected.has(m.id))
+ if(machines.length && button.isConnected)openBatchVersions(machines,button.dataset.component,button.closest('#fleet'))
 })
 
 function editor(m){

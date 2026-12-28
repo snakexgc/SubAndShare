@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"subandshare/internal/panel"
 )
@@ -30,14 +32,17 @@ func sameVersion(a, b string) bool {
 	return strings.TrimPrefix(a, "v") == strings.TrimPrefix(b, "v")
 }
 
+func validPanelTarget(channel, target string) bool {
+	return channel == "stable" && releaseTag.MatchString(target) ||
+		channel == "dev" && devTag.MatchString(target)
+}
+
 func readPanelUpdate(ctx context.Context, p *panel.Client, current string) (panelUpdateInfo, error) {
 	var info panelUpdateInfo
 	if err := p.Do(ctx, "GET", "/server/getPanelUpdateInfo", nil, &info); err != nil {
 		return info, err
 	}
-	valid := info.Channel == "stable" && releaseTag.MatchString(info.LatestVersion) ||
-		info.Channel == "dev" && devTag.MatchString(info.LatestVersion)
-	if !valid || info.CurrentVersion == "" {
+	if !validPanelTarget(info.Channel, info.LatestVersion) || info.CurrentVersion == "" {
 		return info, errors.New("面板返回的升级通道或版本信息无效")
 	}
 	// On the stable channel a dev build reports its base release here,
@@ -66,11 +71,73 @@ func readXrayVersions(ctx context.Context, p *panel.Client) ([]string, error) {
 	return versions, nil
 }
 
+type versionChange struct{ ID, Current, Target, Channel string }
+
+type versionRequest struct {
+	versionChange
+	Component, RunID string
+}
+
+func (s *server) applyMachineVersionBatch(ctx context.Context, c config, b []byte) (any, error) {
+	var req struct {
+		Component string
+		Items     []versionChange
+	}
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	if dec.Decode(&req) != nil || len(req.Items) < 1 || len(req.Items) > 4 ||
+		(req.Component != "panel" && req.Component != "xray") {
+		return nil, errors.New("请选择 1 至 4 台服务器及有效的升级组件")
+	}
+
+	// Reject malformed groups before dispatching any of their writes.
+	seen := make(map[string]bool)
+	for _, item := range req.Items {
+		if item.ID == "" || item.ID != strings.TrimSpace(item.ID) || seen[item.ID] || strings.TrimSpace(item.Current) == "" {
+			return nil, errors.New("服务器重复或缺少版本信息")
+		}
+		seen[item.ID] = true
+		if req.Component == "panel" {
+			if !validPanelTarget(item.Channel, item.Target) {
+				return nil, errors.New("面板更新通道或目标版本无效")
+			}
+		} else if item.Channel != "" || !releaseTag.MatchString(item.Target) || !sameVersion(item.Target, req.Items[0].Target) {
+			return nil, errors.New("批量切换 Xray-core 需要选择同一个有效版本")
+		}
+	}
+
+	// The API holds the write lock for this bounded group. Independent panels
+	// can run in parallel, with status checks left to subsequent read requests.
+	results := make([]jsonObj, len(req.Items))
+	var wg sync.WaitGroup
+	for i, item := range req.Items {
+		wg.Go(func() {
+			v := versionRequest{versionChange: item, Component: req.Component}
+			result, err := s.machineVersion(ctx, c, "machineVersionBatchApply", v)
+			if err != nil {
+				result = jsonObj{"accepted": false, "error": err.Error()}
+				var uncertain *panel.UnconfirmedVersionWrite
+				if errors.As(err, &uncertain) {
+					result["unconfirmed"] = true
+				}
+			}
+			result["id"] = item.ID
+			results[i] = result
+		})
+	}
+	wg.Wait()
+	return jsonObj{"items": results}, nil
+}
+
 func (s *server) manageMachineVersions(ctx context.Context, c config, action string, b []byte) (any, error) {
-	var req struct{ ID, Component, Current, Target, Channel, RunID string }
+	var req versionRequest
 	if json.Unmarshal(b, &req) != nil || (req.RunID != "" && !updateID.MatchString(req.RunID)) {
 		return nil, errors.New("版本请求无效")
 	}
+	return s.machineVersion(ctx, c, action, req)
+}
+
+func (s *server) machineVersion(ctx context.Context, c config, action string, req versionRequest) (jsonObj, error) {
 	p, st, err := s.panelStatus(ctx, c, req.ID)
 	if err != nil {
 		return nil, err
@@ -97,7 +164,7 @@ func (s *server) manageMachineVersions(ctx context.Context, c config, action str
 
 	// Re-read the chosen component on submit under the normal write lock.
 	// No browser-supplied URL, arbitrary tag or implicit channel change.
-	apply := action == "machineVersionApply"
+	apply := action == "machineVersionApply" || action == "machineVersionBatchApply"
 	stale := errors.New("当前版本或可用版本已变化，请重新检查后确认")
 	switch req.Component {
 	case "panel":
@@ -120,7 +187,7 @@ func (s *server) manageMachineVersions(ctx context.Context, c config, action str
 			return nil, err
 		}
 		if !updateID.MatchString(job.RunID) {
-			return nil, errors.New("面板未返回有效的升级任务编号，请稍后核对实际版本")
+			return nil, &panel.UnconfirmedVersionWrite{Err: errors.New("面板未返回有效的升级任务编号，请稍后核对实际版本")}
 		}
 		return jsonObj{"accepted": true, "runId": job.RunID}, nil
 	case "xray":
@@ -132,11 +199,15 @@ func (s *server) manageMachineVersions(ctx context.Context, c config, action str
 			result["xrayVersions"] = versions
 			return result, nil
 		}
-		if req.Current == "" || req.Current != st.Xray.Version || sameVersion(req.Current, req.Target) ||
-			!slices.Contains(versions, req.Target) {
+		// Different panels can list the common release with or without "v".
+		// Use only the exact tag from this panel to build the request path.
+		index := slices.IndexFunc(versions, func(tag string) bool {
+			return tag == req.Target || action == "machineVersionBatchApply" && sameVersion(tag, req.Target)
+		})
+		if index < 0 || req.Current == "" || req.Current != st.Xray.Version || sameVersion(req.Current, req.Target) {
 			return nil, stale
 		}
-		if err := p.Do(ctx, "POST", "/server/installXray/"+req.Target, nil, nil); err != nil {
+		if err := p.Do(ctx, "POST", "/server/installXray/"+versions[index], nil, nil); err != nil {
 			return nil, err
 		}
 		return jsonObj{"accepted": true}, nil

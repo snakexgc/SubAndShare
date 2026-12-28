@@ -7,9 +7,12 @@ const {chromium} = require(process.env.PLAYWRIGHT_CORE || 'playwright-core')
 
 function mockConsole() {
   const make = (length, f) => Array.from({length}, (_,i) => f(i))
-  const machines = make(2, i => ({id:'m'+i, name:'Server '+i, url:'https://server.invalid/', online:true}))
+  const batch = location.search === '?batch'
+  const machines = make(batch ? 6 : 2, i => ({id:'m'+i, name:'Server '+i, url:'https://server.invalid/', online:i!==5}))
   const runtime = Object.fromEntries(machines.map(m => [m.id,{version:'3.12.0',xrayVersion:'26.11.9',xray:'running'}]))
+  if (batch) runtime.m4.version = '3.12.1'
   const runId = '1798345678901234567'
+  const batchRun = id => runId.slice(0,-1)+id.slice(1)
   const inbounds = make(8, i => ({
     machineId:machines[i%2].id, id:1+Math.floor(i/2), tag:'in-'+i, port:12000+i,
     protocol:'vless', network:'tcp', security:'reality', enable:true, vision:true
@@ -24,7 +27,7 @@ function mockConsole() {
     machineId, inboundId:id, exitId:machineId, outboundTag:'exit', multiplier:1, nodeName:'Node '+i
   }))
   let version = 0
-  const app = window.mock = {calls:[],writes:[],progress:{pending:false}}
+  const app = window.mock = {calls:[],writes:[],batches:[],progress:{pending:false}}
   // Drive the polling intervals manually.
   const schedule = window.setTimeout
   window.setTimeout = (fn,delay,...args) => {
@@ -53,16 +56,37 @@ function mockConsole() {
       case 'publicURL': return reply(true)
       case 'machineVersions': {
         const m = runtime[req.id]
+        if (app.noCommon && req.id==='m0') return reply({...m,xrayVersions:['v26.12.1']})
+        if (app.recovery && req.id==='m2') return reply({error:'连接失败'},400)
+        if (app.recovery && req.id==='m1') m.xrayVersion='26.11.9'
+        const xrayVersions = batch && req.id==='m1' ? ['v26.11.9','26.10.29'] : ['v26.12.1','v26.11.9','v26.10.29']
         return reply(req.component === 'panel'
           ? {...m,panel:{channel:'stable',currentVersion:m.version,latestVersion:'v3.12.1',updateAvailable:m.version==='3.12.0'}}
-          : {...m,xrayVersions:['v26.12.1','v26.11.9','v26.10.29']})
+          : {...m,xrayVersions})
       }
+      case 'machineVersionBatchApply':
+        app.batches.push(req)
+        return reply({items:req.items.map(({id}) => {
+          if (app.recovery) return {id,accepted:false,unconfirmed:true,error:'连接中断'}
+          if (req.component === 'xray') return {id,accepted:true}
+          if (id === 'm1') return {id,accepted:false,error:'面板拒绝升级'}
+          return {id,accepted:true,runId:batchRun(id)}
+        })})
       case 'machineVersionApply':
         app.upgrade = req
         app.updating = req.component === 'panel'
         return reply({accepted:true,runId:app.updating ? runId : undefined})
       case 'machineVersionStatus': {
         const m = runtime[req.id]
+        if (batch) {
+          if (app.batches.at(-1).component === 'panel') {
+            if (req.runId !== batchRun(req.id)) return reply({error:'升级任务不匹配'},400)
+            m.version = '3.12.1'
+            return reply({...m,updateState:'success'})
+          }
+          m.xrayVersion = '26.10.29'
+          return reply(m)
+        }
         if (app.versionChecks?.length) {
           const next = app.versionChecks.shift()
           return next ? reply({...m,...next}) : reply({error:'面板通信失败'},400)
@@ -254,6 +278,92 @@ async function exercise(page) {
   assert.match(await page.locator('.reset-heading [role=status]').textContent(),/重新读取预览/)
   assert.equal(await page.locator('dialog [type=submit]').isDisabled(),true)
   assert.deepEqual(await calls(),['machineResetPreview','machineReset'])
+
+  await page.goto('https://console.invalid/?batch#servers')
+  const selectAll = page.locator('[data-select-all]')
+  assert.equal(await page.locator('[data-action=batchVersions]:disabled').count(),2)
+  const selected = () => page.locator('[data-machine-select]:checked').evaluateAll(rows => rows.map(r => r.value))
+  const online = ['m0','m1','m2','m3','m4']
+  const query = page.locator('#fleet input[type=search]')
+  assert.equal(await page.locator('[data-machine-select][value=m5]').isDisabled(),true)
+  await click('[data-machine-select][value=m0]')
+  await query.fill('Server 1')
+  await selectAll.check()
+  await query.fill('')
+  assert.deepEqual(await selected(),['m0','m1'])
+  assert.equal(await selectAll.evaluate(el => el.indeterminate),true)
+  await click('[data-clear-selection]')
+  assert.deepEqual(await selected(),[])
+  await selectAll.check()
+  assert.deepEqual(await selected(),online)
+  await calls()
+
+  const openBatch = component => click(`[data-action=batchVersions][data-component=${component}]`)
+  await openBatch('panel')
+  await submit()
+  await click('dialog [data-action=dismiss]')
+  assert.deepEqual(await calls(),online.map(() => 'machineVersions'))
+
+  for (const component of ['panel','xray']) {
+    const panel = component === 'panel'
+    await selectAll.check()
+    await openBatch(component)
+    if (!panel) {
+      const target = page.locator('dialog select[name=target]')
+      await target.selectOption('v26.10.29')
+      assert.equal(await target.locator('[value="v26.12.1"]').count(),0)
+      assert.equal(await target.locator('[value="v26.11.9"]').isDisabled(),true)
+    }
+    await submit()
+    assert.deepEqual(await calls(),online.map(() => 'machineVersions'))
+    await submit()
+    await pollVersion()
+    if (!panel) {
+      // The fifth server may be submitted after the first four are verified.
+      await page.waitForFunction(() => !!mock.poll2s || document.querySelectorAll('[data-batch-id][data-state=success]').length===5)
+      if (await page.evaluate(() => !!mock.poll2s)) await pollVersion()
+    }
+    for (const id of online) {
+      const state = panel && id==='m4' ? 'skipped' : panel && id==='m1' ? 'failed' : 'success'
+      await page.locator(`dialog [data-batch-id=${id}][data-state=${state}]`).waitFor()
+    }
+    const batches = await page.evaluate(() => mock.batches.splice(0))
+    assert.equal(batches.length,panel ? 1 : 2)
+    assert.ok(batches.every(b => b.component===component && b.items.length<=4))
+    assert.deepEqual(batches.flatMap(b => b.items).sort((a,b) => a.id.localeCompare(b.id)),
+      panel ? online.slice(0,4).map(id => ({id,current:'3.12.0',target:'v3.12.1',channel:'stable'}))
+        : online.map(id => ({id,current:'26.11.9',target:id==='m1' ? '26.10.29' : 'v26.10.29'})))
+    const expected = batches.map(() => 'machineVersionBatchApply')
+    expected.push(...Array(panel ? 3 : 5).fill('machineVersionStatus'))
+    assert.deepEqual((await calls()).sort(),expected)
+    await click('dialog [data-action=dismiss]')
+    assert.ok((await page.locator('#fleet tbody tr').first().textContent()).includes(panel ? '3.12.1' : '26.10.29'))
+  }
+
+  await click('[data-clear-selection]')
+  for (const id of ['m0','m1','m2']) await click(`[data-machine-select][value=${id}]`)
+  await page.evaluate(() => {mock.noCommon = true})
+  await openBatch('xray')
+  await page.locator('dialog [data-note]').filter({hasText:'没有共同'}).waitFor()
+  assert.ok(await page.locator('dialog [type=submit]').isDisabled())
+  assert.deepEqual(await calls(),Array(3).fill('machineVersions'))
+
+  // Rechecking a lost installation response must only query the affected
+  // machine. One of its peers is already current, another failed the preview.
+  await page.evaluate(() => {mock.noCommon = false; mock.recovery = true})
+  await click('dialog [data-reload]')
+  await page.locator('dialog select[name=target]').selectOption('v26.10.29')
+  await submit()
+  await submit()
+  await page.locator('[data-batch-id=m0][data-state=skipped]').waitFor()
+  await page.locator('[data-batch-id=m1][data-state=unknown]').waitFor()
+  await page.locator('[data-batch-id=m2][data-state=failed]').waitFor()
+  assert.deepEqual(await page.evaluate(() => mock.batches.flatMap(b=>b.items.map(i=>i.id))),['m1'])
+  assert.deepEqual(await calls(),[...Array(3).fill('machineVersions'),'machineVersionBatchApply'])
+  await click('dialog [data-reload]')
+  await pollVersion()
+  await page.locator('[data-batch-id=m1][data-state=success]').waitFor()
+  assert.deepEqual(await calls(),['machineVersionStatus'])
 }
 
 async function main() {

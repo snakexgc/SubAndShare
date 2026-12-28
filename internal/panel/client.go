@@ -25,6 +25,13 @@ var ErrNotFound = errors.New("面板中未找到该记录")
 
 var errUnauthorized = errors.New("面板认证失败，请检查凭据或令牌有效期")
 
+// UnconfirmedVersionWrite marks a dispatched update with no reliable outcome.
+// Check the running version before deciding whether to try another install.
+type UnconfirmedVersionWrite struct{ Err error }
+
+func (e *UnconfirmedVersionWrite) Error() string { return e.Err.Error() }
+func (e *UnconfirmedVersionWrite) Unwrap() error { return e.Err }
+
 // Client may be shared across calls for the same panel and credentials.
 type Client struct {
 	config    Config
@@ -188,9 +195,15 @@ func (c *Client) send(ctx context.Context, s *session, method, path string, body
 	} else if s.csrf != "" && method != http.MethodGet && method != http.MethodHead {
 		req.Header.Set("X-CSRF-Token", s.csrf)
 	}
+	unconfirmed := func(err error) error {
+		if method == http.MethodPost && (path == "/panel/api/server/updatePanel" || strings.HasPrefix(path, "/panel/api/server/installXray/")) {
+			return &UnconfirmedVersionWrite{Err: err}
+		}
+		return err
+	}
 	res, err := s.http.Do(req)
 	if err != nil {
-		return transportError(err)
+		return unconfirmed(transportError(err))
 	}
 	defer res.Body.Close()
 	switch res.StatusCode {
@@ -202,14 +215,18 @@ func (c *Client) send(ctx context.Context, s *session, method, path string, body
 	case http.StatusNotFound:
 		return errors.New("面板接口不存在（HTTP 404），请检查访问路径和版本")
 	default:
-		return fmt.Errorf("面板请求失败（HTTP %d）", res.StatusCode)
+		err := fmt.Errorf("面板请求失败（HTTP %d）", res.StatusCode)
+		if res.StatusCode < 400 || res.StatusCode >= 500 || res.StatusCode == http.StatusRequestTimeout {
+			return unconfirmed(err)
+		}
+		return err
 	}
 	data, err := io.ReadAll(io.LimitReader(res.Body, maxResponseBytes+1))
 	if err != nil {
-		return transportError(err)
+		return unconfirmed(transportError(err))
 	}
 	if len(data) > maxResponseBytes {
-		return errors.New("面板响应超过 16 MiB")
+		return unconfirmed(errors.New("面板响应超过 16 MiB"))
 	}
 	var result struct {
 		Success *bool           `json:"success"`
@@ -217,13 +234,13 @@ func (c *Client) send(ctx context.Context, s *session, method, path string, body
 		Obj     json.RawMessage `json:"obj"`
 	}
 	if json.Unmarshal(data, &result) != nil || result.Success == nil {
-		return errors.New("面板响应格式异常，请检查面板地址和版本")
+		return unconfirmed(errors.New("面板响应格式异常，请检查面板地址和版本"))
 	}
 	if !*result.Success {
 		return panelError(path, result.Msg)
 	}
 	if out != nil && json.Unmarshal(result.Obj, out) != nil {
-		return errors.New("无法解析面板返回的数据，请检查 3x-ui 版本")
+		return unconfirmed(errors.New("无法解析面板返回的数据，请检查 3x-ui 版本"))
 	}
 	return nil
 }

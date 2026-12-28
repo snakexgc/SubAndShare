@@ -118,6 +118,34 @@ button.server-count{min-width:44px;justify-content:flex-start;margin-left:-5px;g
 .version-list label:has(:enabled):hover,.version-list label:has(:checked:enabled){background:var(--light);color:var(--accent)}
 .version-list .tag{margin-left:auto}
 .version-list input[type=radio]{min-height:0;width:16px;height:16px;margin:0;padding:0;accent-color:var(--accent);cursor:inherit}
+#fleet .identity input{flex:none}
+#fleet .identity label{display:block}
+#fleet .identity input:enabled+div label{cursor:pointer}
+#fleet .identity input:disabled{cursor:default}
+#fleet tr:has([data-machine-select]:checked){background:#f5f6ff}
+.fleet-batch,.fleet-batch label,.batch-heading,.batch-version{display:flex;align-items:center;gap:10px}
+.fleet-batch{width:100%;border-top:1px solid var(--border);padding-top:12px;flex-wrap:wrap}
+.fleet-batch label{min-height:36px;cursor:pointer;white-space:nowrap}
+.fleet-batch .actions{margin-left:auto;gap:8px}
+.fleet-batch .actions button{font-size:13px;min-height:36px;padding:0 12px}
+.fleet-batch .actions button:enabled{border-color:#ceccf7;color:var(--accent)}
+.fleet-batch .glyph{width:16px;height:16px}
+.batch-heading{justify-content:space-between;margin-bottom:8px}
+.batch-heading button{flex:none}
+.batch-target{margin:8px 0}
+.batch-list{border:1px solid var(--border);border-radius:10px;margin-top:14px;max-height:44dvh;overflow:auto;overscroll-behavior:contain}
+.batch-row{display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-items:center;gap:4px 18px;padding:12px 14px;overflow-wrap:anywhere}
+.batch-row+.batch-row{border-top:1px solid var(--border)}
+.batch-row .tag{justify-self:end}
+.batch-version{flex-wrap:wrap;gap:6px}
+.batch-version b,.batch-version .glyph{color:var(--accent)}
+.batch-version .glyph{width:15px;height:15px}
+.batch-reason{grid-column:1/-1}
+.batch-row:is([data-state=ready],[data-state=submitting],[data-state=verifying]) .tag{color:var(--accent);background:var(--light)}
+.batch-row[data-state=success] .tag{background:#e5f7ef;color:var(--green)}
+.batch-row[data-state=failed] .tag{background:#fff1f2;color:var(--danger)}
+.batch-row[data-state=failed] .batch-reason{color:var(--danger)}
+.batch-row[data-state=unknown] .tag{background:#fff4e1;color:var(--amber)}
 .server-traffic{font-variant-numeric:tabular-nums}
 .server-traffic .muted{display:flex;flex-wrap:wrap;gap:0 12px}
 .server-traffic .muted span{white-space:nowrap}
@@ -302,6 +330,8 @@ details[open]>summary{margin-bottom:6px}
 }
 @media(min-width:701px) and (max-width:810px),(min-width:901px) and (max-width:1060px){
 #fleet :is(td,th):not(:first-child,:last-child){padding-inline:4px}
+#fleet .identity{gap:7px}
+#fleet .server-controls .glyph,#fleet .server-actions>.link .glyph{display:none}
 .server-versions button.link{grid-template-columns:1fr auto;gap:2px 4px;line-height:1.3;padding-block:3px}
 .server-versions button .mono{grid-area:2/1/3/-1}
 }
@@ -321,6 +351,15 @@ button{min-height:44px}button.icon,button.link{min-height:44px}button.icon{width
 .toolbar{padding:16px;gap:9px}
 }
 @media(max-width:700px){
+.fleet-batch{gap:4px 10px}
+.fleet-batch .actions{width:100%}
+.fleet-batch .actions button{flex:1;min-height:44px;padding:0 4px;gap:4px}
+.fleet-batch label{min-height:44px}
+.fleet-batch [data-clear-selection]{margin-left:auto}
+.batch-row{grid-template-columns:minmax(0,1fr) auto;gap:5px 8px;padding:10px 12px}
+.batch-row .tag{grid-area:1/2}
+.batch-version{grid-column:1/-1}
+.batch-list{max-height:40dvh}
 .config-controls button{padding-inline:7px;min-height:44px}
 #json-caption{flex:1 1 100%}
 .page-actions{gap:6px}.page-actions button{padding-inline:9px;font-size:13px}
